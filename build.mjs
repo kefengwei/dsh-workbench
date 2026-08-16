@@ -4,7 +4,7 @@
 import { build } from "esbuild";
 import { copyFile, mkdir } from "node:fs/promises";
 
-const BANNER = `window.__ModuleLoader__.load({id:'dsh-workbench',factory:(require)=>{var module={exports:{}};var exports=module.exports;`;
+const BANNER = `window.__ModuleLoader__.load({id:'@kefengwei/dsh-workbench',factory:(require)=>{var module={exports:{}};var exports=module.exports;`;
 const FOOTER = `return module.exports;}});`;
 
 const shared = {

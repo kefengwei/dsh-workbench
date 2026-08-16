@@ -28,14 +28,14 @@ The package is a dual-face dsh plugin: a host half (HTTP routes for files, git, 
 ```bash
 # 1. install into the web profile's workspace
 cd ~/.dsh/profiles/web          # or %USERPROFILE%\.dsh\profiles\web on Windows
-pnpm add dsh-workbench
+pnpm add @kefengwei/dsh-workbench
 
 # 2. register the loader entry in the profile patch layer
 #    append to ~/.dsh/profiles/web/cordis.patch.yml:
 #
 #    - insert:
 #        - id: workbench
-#          name: 'dsh-workbench'
+#          name: '@kefengwei/dsh-workbench'
 #          inject: [webServer]
 
 # 3. restart dsh web, then Ctrl+Shift+R the page
@@ -82,7 +82,7 @@ All filesystem/git paths are confined to the session workspace root; paths escap
 
 ```bash
 # remove the entry from ~/.dsh/profiles/web/cordis.patch.yml
-cd ~/.dsh/profiles/web && pnpm remove dsh-workbench
+cd ~/.dsh/profiles/web && pnpm remove @kefengwei/dsh-workbench
 # restart dsh web
 ```
 

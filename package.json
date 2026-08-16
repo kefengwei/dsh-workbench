@@ -1,5 +1,5 @@
 {
-  "name": "dsh-workbench",
+  "name": "@kefengwei/dsh-workbench",
   "version": "0.1.0",
   "description": "VSCode-style workbench for the DeepSeek Harness (dsh) web GUI: a resizable drawer with a workspace file tree, Monaco editor, global search & replace, Git source control, a persistent terminal, and C# LSP support.",
   "type": "module",
