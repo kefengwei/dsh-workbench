@@ -1,0 +1,59 @@
+{
+  "name": "dsh-workbench",
+  "version": "0.1.0",
+  "description": "VSCode-style workbench for the DeepSeek Harness (dsh) web GUI: a resizable drawer with a workspace file tree, Monaco editor, global search & replace, Git source control, a persistent terminal, and C# LSP support.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "deepseek",
+    "monaco",
+    "editor",
+    "files",
+    "explorer",
+    "git",
+    "terminal",
+    "workbench",
+    "plugin",
+    "cordis"
+  ],
+  "license": "MIT",
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "lib/client.js.map",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "monaco-languageclient": "^9.11.0",
+    "vscode-ws-jsonrpc": "^3.5.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
