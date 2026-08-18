@@ -19,7 +19,38 @@ A VSCode-style **workbench** for the [DeepSeek Harness](https://github.com/deeps
 - DeepSeek Harness web profile (`dsh web`), any recent version
 - Runtime network access to CDNs: Monaco (`cdn.jsdelivr.net` → `unpkg.com` → `registry.npmmirror.com`, override with `window.__DSH_MONACO_BASE__`), xterm.js, and vscode-icons (`cdn.jsdelivr.net`)
 - `node-pty` builds on install (prebuilt binaries for common platforms)
-- C# LSP needs `csharp-ls` on `PATH` (optional; everything else works without it)
+- Optional language servers for hover / go-to-definition / find-references (everything else works without them):
+
+### LSP dependencies
+
+Both servers are optional. The status dot in the drawer's status bar shows
+`idle / connecting / analyzing / ready / error` for the combined LSP state;
+install the server for a language and restart dsh to enable it.
+
+**C# — csharp-ls** (resolved from `~/.dotnet/tools` first, then `PATH`):
+
+```bash
+# requires the .NET SDK (https://dotnet.microsoft.com/download)
+dotnet tool install --global csharp-ls
+# verify:
+csharp-ls --version
+```
+
+**TypeScript / JavaScript — typescript-language-server** (resolved from the
+profile's `node_modules` first, then `PATH`). The host also pins
+`TSSERVER_PATH` to a local or global `typescript` tree automatically:
+
+```bash
+# requires typescript 5.x — native TypeScript 7 ships no tsserver.js and
+# will not work as the language server backend
+npm install -g typescript-language-server "typescript@5"
+# verify (Windows: use the .cmd entry, not the extensionless shim):
+where typescript-language-server
+```
+
+> Windows note: the host picks the first real binary from `where` output
+> (`.cmd`/`.exe`), so the extensionless npm shim is skipped automatically.
+> After a global install, restart dsh so its `PATH` picks the new binary up.
 
 ## Install
 

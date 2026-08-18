@@ -19,8 +19,8 @@
  * Reads/writes outside it are rejected with 403. Text files only; a size cap
  * protects the browser.
  */
-import { readFile, writeFile, readdir, stat } from "node:fs/promises";
-import { join, resolve, relative, sep } from "node:path";
+import { readFile, writeFile, readdir, stat, realpath } from "node:fs/promises";
+import { join, resolve, relative, sep, dirname, basename, isAbsolute } from "node:path";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { WebSocketServer } from "ws";
@@ -39,13 +39,18 @@ const MAX_DIFF_BYTES = 4 * 1024 * 1024; // 4 MiB diff cap
 export const inject = ["webServer"];
 
 function json(res, status, body) {
-	const payload = JSON.stringify(body);
-	res.writeHead(status, {
-		"content-type": "application/json; charset=utf-8",
-		"content-length": Buffer.byteLength(payload),
-		"cache-control": "no-store"
-	});
-	res.end(payload);
+	// The client may have disconnected while a slow operation ran; writing to
+	// a destroyed/ended response throws and must not escape the handler.
+	if (res.destroyed || res.writableEnded) return;
+	try {
+		const payload = JSON.stringify(body);
+		res.writeHead(status, {
+			"content-type": "application/json; charset=utf-8",
+			"content-length": Buffer.byteLength(payload),
+			"cache-control": "no-store"
+		});
+		res.end(payload);
+	} catch { /* response already gone */ }
 }
 
 function escapeRegExp(value) {
@@ -75,11 +80,24 @@ function readBody(req) {
 /**
  * Run one git command inside the workspace root. Path arguments are passed as
  * separate argv entries (never shell-interpolated), so spaces and special
- * characters in file names are safe.
+ * characters in file names are safe. A hard timeout kills hung commands
+ * (network push, credential prompts) so requests and child processes cannot
+ * leak forever.
  */
 function execGit(cwd, args) {
 	return new Promise((resolvePromise, rejectPromise) => {
-		execFile("git", args, { cwd, windowsHide: true, maxBuffer: MAX_DIFF_BYTES }, (error, stdout, stderr) => {
+		let child = null;
+		const timer = setTimeout(() => {
+			// The timed-out git may still complete in the background (push
+			// etc.) — note that in the error so callers don't assume a no-op.
+			const err = new Error(`git ${args[0] ?? ""} timed out after 60s (may still have completed)`);
+			err.code = "ETIMEDOUT";
+			err.status = 500;
+			rejectPromise(err);
+			try { child?.kill(); } catch { /* already gone */ }
+		}, 60000);
+		child = execFile("git", args, { cwd, windowsHide: true, maxBuffer: MAX_DIFF_BYTES }, (error, stdout, stderr) => {
+			clearTimeout(timer);
 			if (error) {
 				const err = new Error(stderr?.trim() || error.message || "git failed");
 				err.code = error.code;
@@ -225,15 +243,30 @@ function bridgeTerminal(ws, cwd) {
 			return;
 		}
 		if (message.type === "input" && typeof message.data === "string") {
+			if (message.data.length > 8192) return; // cap per-frame input
 			try { proc.write(message.data); } catch { /* noop */ }
 		} else if (message.type === "resize" && Number.isInteger(message.cols) && Number.isInteger(message.rows)) {
+			if (message.cols < 2 || message.cols > 1000 || message.rows < 1 || message.rows > 500) return;
 			try { proc.resize(message.cols, message.rows); } catch { /* noop */ }
 		}
 	});
+	// Heartbeat: half-open sockets (sleep/resume, VPN flakiness) never fire
+	// onclose; ping/pong detects them so the pty is reaped instead of leaking.
+	let lastPong = Date.now();
+	const pingTimer = setInterval(() => {
+		if (Date.now() - lastPong > 60000) {
+			try { ws.terminate(); } catch { /* noop */ }
+			return;
+		}
+		try { ws.ping(); } catch { /* noop */ }
+	}, 30000);
+	ws.on("pong", () => { lastPong = Date.now(); });
 	ws.on("close", () => {
+		clearInterval(pingTimer);
 		try { proc.kill(); } catch { /* noop */ }
 	});
 	ws.on("error", () => {
+		clearInterval(pingTimer);
 		try { proc.kill(); } catch { /* noop */ }
 	});
 }
@@ -284,29 +317,117 @@ function resolveCsharpLs() {
 }
 
 /**
- * Bridge one browser WebSocket to one csharp-ls process. Browser messages are
- * bare JSON-RPC JSON; the bridge frames them for stdio and unframes replies.
+ * Locate the typescript-language-server entry. Prefers a local install
+ * (profile node_modules / plugin workspace), else the global PATH binary.
+ * Also pins an explicit `--tsserver-path` (local typescript first, then the
+ * global npm root) — typescript-language-server only finds typescript via
+ * its own module resolution, and native TypeScript 7 ships no tsserver.js,
+ * so an explicit 5.x tree is required for the LSP to start.
+ * Returns { cmd, args, shell? } for spawn(), or null when unavailable.
  */
-function bridgeLsp(ws) {
-	const csharpLs = resolveCsharpLs();
-	const proc = spawn(csharpLs, [], {
+function resolveTsServer() {
+	let cli = null;
+	try {
+		// Local install: run its cli.mjs through the current Node runtime.
+		const pkgPath = require.resolve("typescript-language-server/package.json");
+		const entry = join(dirname(pkgPath), "lib", "cli.mjs");
+		if (existsSync(entry)) cli = { cmd: process.execPath, args: [entry] };
+	} catch {
+		// not installed locally: fall through to PATH
+	}
+	if (!cli) {
+		try {
+			const which = process.platform === "win32" ? "where" : "which";
+			const lines = execFileSync(which, ["typescript-language-server"], { encoding: "utf8" }).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+			// Windows `where` lists the extensionless npm shim first, which is
+			// not executable — pick the first real binary (.cmd/.bat/.exe/…).
+			const bin = lines.find((l) => /\.(cmd|bat|exe|ps1)$/i.test(l)) ?? lines[0];
+			if (bin) cli = { cmd: bin, args: [], shell: /\.(cmd|bat)$/i.test(bin) };
+		} catch {
+			// not on PATH either
+		}
+	}
+	if (!cli) return null;
+	let tsserver = null;
+	try {
+		const pkg = require.resolve("typescript/package.json");
+		const cand = join(dirname(pkg), "lib", "tsserver.js");
+		if (existsSync(cand)) tsserver = cand;
+	} catch {
+		// no local typescript: try the global npm root
+	}
+	if (!tsserver) {
+		try {
+			const globalRoot = execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim();
+			const cand = join(globalRoot, "typescript", "lib", "tsserver.js");
+			if (existsSync(cand)) tsserver = cand;
+		} catch {
+			// no global typescript either
+		}
+	}
+	// typescript-language-server resolves tsserver via the TSSERVER_PATH env
+	// var (there is no CLI flag for it in this version).
+	if (tsserver) cli.env = { TSSERVER_PATH: tsserver };
+	return cli;
+}
+
+/**
+ * Bridge one browser WebSocket to one LSP server process. Browser messages
+ * are bare JSON-RPC JSON; the bridge frames them for stdio and unframes
+ * replies. `spec.args` is the FULL argv — each server has its own stdio
+ * flag (csharp-ls runs stdio by default and REJECTS unknown flags like
+ * --stdio; typescript-language-server requires --stdio).
+ */
+function bridgeLsp(ws, spec) {
+	const proc = spawn(spec.cmd, spec.args, {
 		stdio: ["pipe", "pipe", "pipe"],
-		windowsHide: true
+		windowsHide: true,
+		shell: spec.shell === true,
+		env: { ...process.env, ...(spec.env ?? {}) }
 	});
 	let settled = false;
+	// Drain stderr (never leave it unread: a full pipe blocks the server) and
+	// keep the tail for diagnostics when the process dies unexpectedly.
+	let stderrTail = "";
+	proc.stderr.on("data", (chunk) => {
+		stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4000);
+	});
 	const close = (code) => {
 		if (settled) return;
 		settled = true;
+		if (code !== void 0 && code !== 0) {
+			console.error(`[dsh-workbench] LSP server exited (code ${code}). stderr tail:\n${stderrTail}`);
+		}
 		try { proc.kill(); } catch { /* already gone */ }
 		try { ws.close(); } catch { /* already closed */ }
 	};
 	ws.on("message", (data) => {
 		const text = data.toString("utf8");
+		// Diagnostics: log the rootUri each client handshake actually sends,
+		// so a "file:///" (drive-root) handshake is visible on the host side.
+		if (text.includes('"initialize"')) {
+			try {
+				const parsed = JSON.parse(text);
+				console.log(`[dsh-workbench] LSP initialize rootUri=${parsed.params?.rootUri ?? "(none)"}`);
+			} catch { /* malformed frame: ignore */ }
+		}
 		const bytes = Buffer.byteLength(text, "utf8");
 		proc.stdin.write(`Content-Length: ${bytes}\r\n\r\n${text}`);
 	});
-	ws.on("close", () => close());
-	ws.on("error", () => close());
+	// Heartbeat: half-open sockets (sleep/resume, VPN flakiness) never fire
+	// onclose; ping/pong detects them so the LSP server process is reaped
+	// instead of leaking (mirrors the terminal bridge).
+	let lastPong = Date.now();
+	const pingTimer = setInterval(() => {
+		if (Date.now() - lastPong > 60000) {
+			try { ws.terminate(); } catch { /* noop */ }
+			return;
+		}
+		try { ws.ping(); } catch { /* noop */ }
+	}, 30000);
+	ws.on("pong", () => { lastPong = Date.now(); });
+	ws.on("close", () => { clearInterval(pingTimer); close(); });
+	ws.on("error", () => { clearInterval(pingTimer); close(); });
 	proc.stdin.on("error", () => close());
 	proc.stdout.on("error", () => close());
 	const decode = createFrameDecoder((message) => {
@@ -314,8 +435,21 @@ function bridgeLsp(ws) {
 		try { ws.send(JSON.stringify(message)); } catch { close(); }
 	});
 	proc.stdout.on("data", decode);
-	proc.on("error", () => close());
-	proc.on("exit", (code) => close(code));
+	proc.on("error", (error) => {
+		if (!settled) {
+			// Surface WHY the server could not start (missing binary etc.)
+			// so the client's status bar / logs show a real reason.
+			try {
+				ws.send(JSON.stringify({
+					jsonrpc: "2.0",
+					method: "window/showMessage",
+					params: { type: 1, message: `[dsh-workbench] LSP server failed to start: ${error.message}` }
+				}));
+			} catch { /* noop */ }
+		}
+		close();
+	});
+	proc.on("exit", (code) => { clearInterval(pingTimer); close(code); });
 }
 
 export function apply(ctx) {
@@ -323,54 +457,137 @@ export function apply(ctx) {
 	const sessions = ctx.get("sessions");
 
 	/**
-	 * Resolve the workspace root for a request: the live session's header cwd
-	 * when a sessionId is supplied and resolvable, else the process cwd.
+	 * Resolve the workspace root for a request. A supplied sessionId resolves
+	 * to its header.cwd when the session is live; right after a dsh restart
+	 * the session store may not have restored yet, so an unknown/absent
+	 * session degrades to the boot cwd instead of failing the whole drawer
+	 * (the Origin checks are the real attack surface gate). The FilesView
+	 * re-requests /root whenever the session's cwd prop changes, so once the
+	 * session restores the tree points at the real workspace again.
 	 */
 	function rootOf(sessionId) {
-		if (typeof sessionId === "string" && sessionId.length > 0 && sessions !== void 0) {
+		if (typeof sessionId === "string" && sessionId.length > 0) {
 			try {
-				const session = sessions.get(sessionId);
+				const session = sessions?.get(sessionId);
 				if (session?.header?.cwd !== void 0) return session.header.cwd;
 			} catch {
 				// session store unavailable or session gone: fall through
 			}
+			ctx.logger?.warn?.(`[dsh-workbench] unknown session ${sessionId}, falling back to ${fallbackRoot}`);
 		}
 		return fallbackRoot;
 	}
 
-	/** Confine a client-supplied absolute path to the workspace root. */
-	function confine(rawPath, workspaceRoot) {
+	/**
+	 * Confine a client-supplied absolute path to the workspace root.
+	 * Lexical resolve() alone is not enough: win32 relative() returns the
+	 * absolute path verbatim for other drives (no ".." to catch), and
+	 * symlinks can point outside the root. So we resolve symlinks on the
+	 * deepest existing ancestor (then re-attach the missing tail) and compare
+	 * the real path against the real root.
+	 */
+	async function confine(rawPath, workspaceRoot) {
 		if (typeof rawPath !== "string" || rawPath.length === 0) {
 			const err = new Error("path is required");
 			err.status = 400;
 			throw err;
 		}
-		const absolute = resolve(workspaceRoot, rawPath);
-		const rel = relative(workspaceRoot, absolute);
-		if (rel.startsWith(`..${sep}`) || rel === "..") {
+		if (rawPath.includes("\0")) {
+			const err = new Error("path contains NUL");
+			err.status = 400;
+			throw err;
+		}
+		const candidate = resolve(workspaceRoot, rawPath);
+		// Walk up until an existing ancestor is found and realpath it.
+		const tail = [];
+		let probe = candidate;
+		let realBase = candidate;
+		for (;;) {
+			try {
+				realBase = await realpath(probe);
+				break;
+			} catch {
+				const parent = dirname(probe);
+				if (parent === probe) break;
+				tail.unshift(basename(probe));
+				probe = parent;
+			}
+		}
+		const realTarget = tail.length > 0 ? join(realBase, ...tail) : realBase;
+		const realRoot = await realpath(workspaceRoot).catch(() => workspaceRoot);
+		const rel = relative(realRoot, realTarget);
+		if (isAbsolute(rel) || rel.startsWith(`..${sep}`) || rel === "..") {
 			const err = new Error(`path escapes the workspace root: ${rawPath}`);
 			err.status = 403;
 			throw err;
 		}
-		return absolute;
+		return realTarget;
+	}
+
+	/** Same-origin check: the request's Origin must match the page's host. */
+	function isTrustedOrigin(req) {
+		const origin = req.headers.origin;
+		if (typeof origin !== "string" || origin.length === 0) return false;
+		const host = req.headers.host ?? "";
+		try {
+			const parsed = new URL(origin);
+			return parsed.origin === `http://${host}` || parsed.origin === `https://${host}`;
+		} catch {
+			return false;
+		}
 	}
 
 	// ── LSP WebSocket bridge ──
-	const lspServer = new WebSocketServer({ noServer: true });
+	const lspServer = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
 	ctx.webServer.registerUpgrade({
 		path: "/monaco-lsp",
 		handler: (req, socket, head) => {
+			if (!isTrustedOrigin(req)) {
+				socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+				socket.destroy();
+				return;
+			}
 			lspServer.handleUpgrade(req, socket, head, (ws) => {
-				bridgeLsp(ws);
+				bridgeLsp(ws, { cmd: resolveCsharpLs(), args: [] });			});
+		}
+	});
+
+	// ── TypeScript/JavaScript LSP bridge (typescript-language-server) ──
+	const tsLspServer = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+	ctx.webServer.registerUpgrade({
+		path: "/monaco-lsp-ts",
+		handler: (req, socket, head) => {
+			if (!isTrustedOrigin(req)) {
+				socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+				socket.destroy();
+				return;
+			}
+			const spec = resolveTsServer();
+			if (!spec) {
+				tsLspServer.handleUpgrade(req, socket, head, (ws) => {
+					try {
+						ws.send(JSON.stringify({ jsonrpc: "2.0", method: "window/showMessage", params: { type: 1, message: "[dsh-workbench] typescript-language-server not found — install with: npm i -g typescript-language-server typescript" } }));
+					} catch { /* noop */ }
+					try { ws.close(); } catch { /* noop */ }
+				});
+				return;
+			}
+			tsLspServer.handleUpgrade(req, socket, head, (ws) => {
+				bridgeLsp(ws, { ...spec, args: [...spec.args, "--stdio"] });
 			});
 		}
 	});
 
 	// ── Terminal WebSocket bridge ──
-	const termServer = new WebSocketServer({ noServer: true });
+	const termServer = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 	ctx.webServer.registerUpgrade({
 		path: "/monaco-term",
 		handler: (req, socket, head) => {
+			if (!isTrustedOrigin(req)) {
+				socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+				socket.destroy();
+				return;
+			}
 			const url = new URL(req.url ?? "/", "http://monaco-term");
 			const cwd = rootOf(url.searchParams.get("sessionId") ?? void 0);
 			termServer.handleUpgrade(req, socket, head, (ws) => {
@@ -384,17 +601,36 @@ export function apply(ctx) {
 		path: "/monaco-fs",
 		handler: async (req, res) => {
 			try {
+				// CSRF guard: state-changing POSTs must come from the page
+				// itself. GETs are lenient — same-origin GETs carry no Origin.
+				if (req.method === "POST" && !isTrustedOrigin(req)) {
+					json(res, 403, { ok: false, error: "forbidden origin" });
+					return;
+				}
 				const url = new URL(req.url ?? "/", "http://monaco-fs");
 				const route = url.pathname.slice("/monaco-fs".length);
 				const workspaceRoot = rootOf(url.searchParams.get("sessionId") ?? void 0);
 
 				if (route === "/root") {
-					json(res, 200, { ok: true, root: workspaceRoot });
+					// `fallback: true` tells the client the session was not
+					// resolvable (e.g. right after a dsh restart) — the client
+					// then defers LSP initialization until a real root exists,
+					// avoiding a rebuild (and visible LSP error) later.
+					const sid = url.searchParams.get("sessionId") ?? "";
+					let sessionRoot = void 0;
+					if (sid && sessions !== void 0) {
+						try {
+							sessionRoot = sessions.get(sid)?.header?.cwd;
+						} catch {
+							// session store unavailable: treat as fallback
+						}
+					}
+					json(res, 200, { ok: true, root: sessionRoot ?? fallbackRoot, fallback: sessionRoot === void 0 });
 					return;
 				}
 
 				if (route === "/list" && req.method === "GET") {
-					const target = confine(url.searchParams.get("path") ?? workspaceRoot, workspaceRoot);
+					const target = await confine(url.searchParams.get("path") ?? workspaceRoot, workspaceRoot);
 					const info = await stat(target);
 					if (!info.isDirectory()) {
 						json(res, 200, { ok: true, entries: [] });
@@ -419,7 +655,7 @@ export function apply(ctx) {
 
 				if (route === "/search" && req.method === "GET") {
 					const query = (url.searchParams.get("q") ?? "").trim().toLowerCase();
-					const target = confine(url.searchParams.get("path") ?? workspaceRoot, workspaceRoot);
+					const target = await confine(url.searchParams.get("path") ?? workspaceRoot, workspaceRoot);
 					if (query.length === 0) {
 						json(res, 200, { ok: true, results: [] });
 						return;
@@ -468,7 +704,7 @@ export function apply(ctx) {
 					const context = Math.min(Math.max(Number(url.searchParams.get("context") ?? 0) || 0, 0), 5);
 					const excludeGlobs = (url.searchParams.get("exclude") ?? "").split(",").map((g) => g.trim()).filter(Boolean);
 					const includeGlobs = (url.searchParams.get("include") ?? "").split(",").map((g) => g.trim()).filter(Boolean);
-					const target = confine(url.searchParams.get("path") ?? workspaceRoot, workspaceRoot);
+					const target = await confine(url.searchParams.get("path") ?? workspaceRoot, workspaceRoot);
 					if (rawQuery.length === 0) {
 						json(res, 200, { ok: true, files: [], truncated: false });
 						return;
@@ -608,7 +844,7 @@ export function apply(ctx) {
 				}
 
 				if (route === "/read" && req.method === "GET") {
-					const target = confine(url.searchParams.get("path") ?? "", workspaceRoot);
+					const target = await confine(url.searchParams.get("path") ?? "", workspaceRoot);
 					const info = await stat(target);
 					if (info.isDirectory()) {
 						json(res, 400, { ok: false, error: "is a directory" });
@@ -634,7 +870,7 @@ export function apply(ctx) {
 						return;
 					}
 					const writeRoot = rootOf(body.sessionId);
-					const target = confine(body.path, writeRoot);
+					const target = await confine(body.path, writeRoot);
 					await writeFile(target, body.text, "utf8");
 					const info = await stat(target);
 					json(res, 200, { ok: true, mtimeMs: info.mtimeMs });
@@ -643,7 +879,15 @@ export function apply(ctx) {
 
 				json(res, 404, { ok: false, error: `unknown route ${route}` });
 			} catch (error) {
-				const status = error?.status ?? 500;
+				// Map OS-level errors to proper client status codes instead of
+				// a blanket 500: missing files (404), permission (403), and
+				// oversized inputs (413) are all normal user scenarios.
+				const code = error?.code;
+				const status = error?.status
+					?? (code === "ENOENT" || code === "ENOTDIR" ? 404
+						: code === "EACCES" || code === "EPERM" ? 403
+							: code === "ENAMETOOLONG" || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? 413
+								: 500);
 				const message = error instanceof Error ? error.message : String(error);
 				if (status === 500) ctx.logger?.error(`[dsh-workbench] ${message}`);
 				json(res, status, { ok: false, error: message });
@@ -657,13 +901,18 @@ export function apply(ctx) {
 		path: "/monaco-git",
 		handler: async (req, res) => {
 			try {
+				// CSRF guard (see /monaco-fs): all git mutations are POSTs.
+				if (req.method === "POST" && !isTrustedOrigin(req)) {
+					json(res, 403, { ok: false, error: "forbidden origin" });
+					return;
+				}
 				const url = new URL(req.url ?? "/", "http://monaco-git");
 				const route = url.pathname.slice("/monaco-git".length);
 				const workspaceRoot = rootOf(url.searchParams.get("sessionId") ?? void 0);
 
 				/** Git-path argument relative to the workspace root (forward slashes). */
-				const gitPath = (raw) => {
-					const absolute = confine(raw, workspaceRoot);
+				const gitPath = async (raw) => {
+					const absolute = await confine(raw, workspaceRoot);
 					return relative(workspaceRoot, absolute).split(sep).join("/");
 				};
 
@@ -684,7 +933,7 @@ export function apply(ctx) {
 				}
 
 				if (route === "/diff" && req.method === "GET") {
-					const rel = gitPath(url.searchParams.get("path") ?? "");
+					const rel = await gitPath(url.searchParams.get("path") ?? "");
 					const cached = url.searchParams.get("cached") === "1";
 					const args = ["diff", "--no-color", "--", rel];
 					if (cached) args.splice(1, 0, "--cached");
@@ -695,7 +944,7 @@ export function apply(ctx) {
 
 				if (route === "/stage" && req.method === "POST") {
 					const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
-					const rel = gitPath(body.path);
+					const rel = await gitPath(body.path);
 					await execGit(workspaceRoot, ["add", "--", rel]);
 					json(res, 200, { ok: true });
 					return;
@@ -703,7 +952,7 @@ export function apply(ctx) {
 
 				if (route === "/unstage" && req.method === "POST") {
 					const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
-					const rel = gitPath(body.path);
+					const rel = await gitPath(body.path);
 					await execGit(workspaceRoot, ["restore", "--staged", "--", rel]);
 					json(res, 200, { ok: true });
 					return;
@@ -724,7 +973,7 @@ export function apply(ctx) {
 
 				if (route === "/discard" && req.method === "POST") {
 					const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
-					const rel = gitPath(body.path);
+					const rel = await gitPath(body.path);
 					await execGit(workspaceRoot, ["restore", "--worktree", "--", rel]);
 					json(res, 200, { ok: true });
 					return;
@@ -878,7 +1127,7 @@ export function apply(ctx) {
 						json(res, 400, { ok: false, error: "path is required" });
 						return;
 					}
-					const rel = gitPath(raw);
+					const rel = await gitPath(raw);
 					const out = await execGit(workspaceRoot, ["show", "--format=", "--no-color", hash, "--", rel]);
 					json(res, 200, { ok: true, diff: out });
 					return;
@@ -897,7 +1146,7 @@ export function apply(ctx) {
 						json(res, 400, { ok: false, error: "invalid rev" });
 						return;
 					}
-					const rel = gitPath(raw);
+					const rel = await gitPath(raw);
 					try {
 						const out = await execGit(workspaceRoot, ["show", `${rev}:${rel}`]);
 						json(res, 200, { ok: true, text: out });
@@ -913,7 +1162,14 @@ export function apply(ctx) {
 
 				json(res, 404, { ok: false, error: `unknown git route ${route}` });
 			} catch (error) {
-				const status = error?.status ?? 500;
+				// OS-level error mapping (see /monaco-fs): 404/403/413 instead
+				// of a blanket 500 for normal user scenarios.
+				const code = error?.code;
+				const status = error?.status
+					?? (code === "ENOENT" || code === "ENOTDIR" ? 404
+						: code === "EACCES" || code === "EPERM" ? 403
+							: code === "ENAMETOOLONG" || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? 413
+								: 500);
 				const message = error instanceof Error ? error.message : String(error);
 				if (status === 500) ctx.logger?.error(`[dsh-workbench] ${message}`);
 				json(res, status, { ok: false, error: message });

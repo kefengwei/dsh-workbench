@@ -24,8 +24,8 @@ const LANG_ALIASES = {
 	c: "c",
 	objectivec: "objective-c", "objective-c": "objective-c", m: "objective-c", mm: "objective-c",
 	// Web
-	typescript: "typescript", ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript",
-	javascript: "javascript", js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript", es6: "javascript",
+	typescript: "typescript", ts: "typescript", tsx: "typescriptreact", mts: "typescript", cts: "typescript",
+	javascript: "javascript", js: "javascript", jsx: "javascriptreact", mjs: "javascript", cjs: "javascript", es6: "javascript",
 	html: "html", htm: "html", cshtml: "html", razor: "html", vue: "html", svelte: "html", xhtml: "html",
 	css: "css", scss: "scss", less: "less", sass: "scss",
 	json: "json", jsonc: "json", json5: "json", geojson: "json",
@@ -197,7 +197,14 @@ async function loadUmdrScript(urls, globalName) {
 		// Replace (not delete) define: a non-configurable property would make
 		// delete throw in strict mode; assignment to undefined is always safe
 		// and UMD's `typeof define === "function"` check then falls through.
-		window.define = void 0;
+		// Force via defineProperty first: some AMD loaders expose a
+		// non-writable define and a bare assignment silently fails, leaving
+		// UMD bundles on the AMD branch (window global never appears).
+		try {
+			Object.defineProperty(window, "define", { value: void 0, writable: true, configurable: true });
+		} catch {
+			window.define = void 0;
+		}
 		let lastError = null;
 		for (const url of urls) {
 			try {
@@ -219,7 +226,11 @@ async function loadUmdrScript(urls, globalName) {
 		}
 		throw new Error(`${globalName} did not appear after loading`);
 	} finally {
-		window.define = savedDefine;
+		try {
+			Object.defineProperty(window, "define", { value: savedDefine, writable: true, configurable: true });
+		} catch {
+			window.define = savedDefine;
+		}
 	}
 }
 
@@ -236,8 +247,18 @@ function loadXterm() {
 			document.head.append(link);
 		}
 		await loadUmdrScript(XTERM_CDNS, "Terminal");
-		await loadUmdrScript(XTERM_FIT_CDNS, "FitAddon");
-		await loadUmdrScript(XTERM_WEBGL_CDNS, "WebglAddon");
+		// Addons are enhancements, not requirements: a failed FitAddon/WebGL
+		// load must not take the whole terminal down.
+		try {
+			await loadUmdrScript(XTERM_FIT_CDNS, "FitAddon");
+		} catch (error) {
+			console.warn("[dsh-workbench] FitAddon unavailable (no auto-fit):", error.message);
+		}
+		try {
+			await loadUmdrScript(XTERM_WEBGL_CDNS, "WebglAddon");
+		} catch (error) {
+			console.warn("[dsh-workbench] WebglAddon unavailable:", error.message);
+		}
 		if (!window.Terminal) throw new Error("xterm failed to load");
 		console.log("[dsh-workbench] xterm", XTERM_VERSION, "ready; WebglAddon:", typeof window.WebglAddon);
 		return window.Terminal;
@@ -390,6 +411,7 @@ function bootstrapMonaco(monaco) {
 	monacoBootstrapped = true;
 	registerMonacoThemes(monaco);
 	lsp.installCSharpLsp(monaco);
+	lsp.installTsLsp(monaco);
 }
 
 function useMonaco() {
@@ -482,14 +504,16 @@ function apply(ctx) {
   box-shadow: inset 0 0 0 1px rgba(255,255,255,0.08);
 }
 .dsh-files-name { overflow: hidden; text-overflow: ellipsis; }
-.dsh-files-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.dsh-files-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .dsh-files-workspace { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .dsh-files-terminal-panel {
-  flex: none; height: 32%;
-  min-height: 120px;
+  /* flex-basis instead of height: participates in the column layout and can
+     never push the status bar (the last main child) out of view. */
+  flex: 0 0 32%;
+  min-height: 120px; max-height: 55%;
   border-top: 1px solid var(--dsw-alias-border-l2, #2a2a2e);
   background: var(--dsw-alias-bg-base, #141416);
-  display: flex; flex-direction: column; min-height: 0;
+  display: flex; flex-direction: column;
 }
 .dsh-files-terminal-panel-hidden { display: none; }
 .dsh-files-terminal-panel > .dsh-terminal { flex: 1; min-height: 0; }
@@ -592,13 +616,25 @@ function apply(ctx) {
 }
 .dsh-files-tab-close:hover { color: var(--dsw-alias-label-primary, #fff); background: rgba(255,255,255,0.1); }
 .dsh-files-statusbar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 3px 10px;
+  flex: none;
+  display: flex; align-items: center;
   font-size: 11px;
   color: var(--dsw-alias-label-tertiary, #9a9aa2);
   background: var(--dsw-alias-bg-elevated, #1b1b1e);
-  border-bottom: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
+  border-top: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
+  min-height: 24px;
 }
+.dsh-status-item {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 0 10px; height: 100%; align-self: stretch;
+  border-right: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
+  color: var(--dsw-alias-label-secondary, #c8c8cc);
+  white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.dsh-status-item:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,0.05)); }
+.dsh-status-path { max-width: 40%; min-width: 0; }
+.dsh-files-status-right { margin-left: auto; display: flex; align-items: center; gap: 6px; padding: 0 8px; }
 .dsh-files-search {
   border-bottom: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
   background: var(--dsw-alias-bg-elevated, #1b1b1e);
@@ -696,10 +732,14 @@ function apply(ctx) {
 .dsh-git-branch-btn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,0.06)); }
 .dsh-git-sync-label { font-size: 10px; font-weight: 400; color: var(--dsw-alias-label-tertiary, #9a9aa2); }
 .dsh-git-branch-menu {
-  border-bottom: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
-  background: var(--dsw-alias-bg-elevated, #1b1b1e);
-  max-height: 40%;
+  /* Floating overlay like the "…" menus — never pushes content down. */
+  position: absolute; top: 32px; left: 8px; z-index: 40;
+  width: 260px; max-height: 60%;
   display: flex; flex-direction: column;
+  background: var(--dsw-alias-bg-elevated, #1b1b1e);
+  border: 1px solid var(--dsw-alias-border-l2, #2a2a2e);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.35);
 }
 .dsh-git-branch-menu-title { padding: 4px 12px; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-tertiary, #9a9aa2); }
 .dsh-git-branch-list { overflow: auto; }
@@ -749,6 +789,29 @@ function apply(ctx) {
   color: var(--dsw-alias-label-tertiary, #9a9aa2);
 }
 .dsh-git-entry-discard:hover { background: var(--dsw-alias-state-error-primary, #e5534b); color: #fff; border-color: var(--dsw-alias-state-error-primary, #e5534b); }
+.dsh-git-history {
+  flex: none; display: flex; flex-direction: column; min-height: 0;
+  border-top: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
+}
+.dsh-git-history-resizer {
+  flex: none; height: 5px; cursor: row-resize;
+  background: transparent;
+}
+.dsh-git-history-resizer:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,0.08)); }
+.dsh-git-history-head {
+  display: flex; align-items: center; gap: 4px;
+  padding: 2px 12px 2px 6px;
+  font-size: 11px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.4px;
+  color: var(--dsw-alias-label-tertiary, #9a9aa2);
+  cursor: pointer; user-select: none;
+}
+.dsh-git-history-head:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,0.04)); }
+.dsh-git-history-title { flex: none; }
+.dsh-git-history .dsh-git-log {
+  flex: 1; min-height: 0;
+  max-height: none; border-bottom: none;
+}
 .dsh-git-log {
   border-bottom: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
   max-height: 30%; overflow: auto;
@@ -925,20 +988,23 @@ function apply(ctx) {
   background: var(--dsw-alias-bg-base, #141416);
 }
 .dsh-git-commit {
-  display: flex; align-items: center; gap: 8px;
-  padding: 6px 10px;
-  border-top: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1, #2a2a2e);
 }
 .dsh-git-commit-input {
-  flex: 1; min-width: 0;
-  font: inherit; font-size: 12px;
-  padding: 4px 8px; border-radius: 6px;
+  flex: 1; min-width: 0; resize: none;
+  font: inherit; font-size: 12px; line-height: 1.45;
+  padding: 5px 8px; border-radius: 6px;
   border: 1px solid var(--dsw-alias-border-l2, #2a2a2e);
   background: var(--dsw-alias-bg-base, #141416);
   color: var(--dsw-alias-label-primary, #e4e4e7);
   outline: none;
 }
 .dsh-git-commit-input:focus { border-color: var(--dsw-alias-state-info-primary, #4d9fff); }
+.dsh-git-commit-row {
+  display: flex; align-items: center; justify-content: flex-end; gap: 6px;
+}
 .dsh-git-commit-btn {
   font: inherit; font-size: 12px;
   padding: 4px 12px; border-radius: 6px;
@@ -950,8 +1016,9 @@ function apply(ctx) {
 .dsh-git-commit-btn:hover:not(:disabled) { background: var(--dsw-alias-button-floating-hover, #2a2a2e); }
 .dsh-git-commit-btn:disabled { opacity: 0.5; cursor: default; }
 .dsh-git-commit-wrap { position: relative; }
+/* The commit box sits at the top now, so the menu drops downward. */
 .dsh-git-commit-menu {
-  position: absolute; right: 8px; bottom: calc(100% + 4px); z-index: 40;
+  position: absolute; right: 8px; top: calc(100% + 4px); z-index: 40;
   min-width: 160px; padding: 4px;
   display: flex; flex-direction: column;
   background: var(--dsw-alias-bg-elevated, #1b1b1e);
@@ -1085,7 +1152,7 @@ function apply(ctx) {
 .dsh-files-status-right { display: flex; align-items: center; gap: 10px; }
 .dsh-files-dirty-hint { color: var(--dsw-alias-state-warning-primary, #e8b339); }
 .dsh-files-save-error { color: var(--dsw-alias-state-error-primary, #e5534b); }
-.dsh-files-editor { flex: 1; min-height: 0; background: #1e1e1e; }
+.dsh-files-editor { flex: 1; min-height: 0; background: var(--dsw-alias-bg-base, #1e1e1e); }
 .dsh-files-editor-wrap { position: relative; width: 100%; height: 100%; display: flex; }
 .dsh-files-editor-wrap-preview .dsh-files-editor-host { flex: 1 1 55%; min-width: 0; }
 .dsh-files-diff { display: flex; flex-direction: column; height: 100%; min-height: 0; }
@@ -1143,6 +1210,77 @@ function apply(ctx) {
   background: var(--dsw-alias-interactive-bg-active, rgba(255,255,255,0.1));
   color: var(--dsw-alias-label-primary, #fff);
 }
+/* ── whole-workbench themes: data-wb-theme on the overlay cascades these
+   variable sets over every dsw-alias color used in the drawer ── */
+.dsh-files-overlay[data-wb-theme="vs-dark"],
+.dsh-files-overlay[data-wb-theme="hc-black"] {
+  --dsw-alias-bg-base: #1e1e1e;
+  --dsw-alias-bg-elevated: #252526;
+  --dsw-alias-label-primary: #e4e4e7;
+  --dsw-alias-label-secondary: #c8c8cc;
+  --dsw-alias-label-tertiary: #9a9aa2;
+  --dsw-alias-border-l1: #333333;
+  --dsw-alias-border-l2: #3c3c3c;
+  --dsw-alias-interactive-bg-hover: rgba(255,255,255,0.08);
+  --dsw-alias-interactive-bg-active: rgba(255,255,255,0.12);
+  --dsw-alias-button-floating-fill: #2d2d30;
+  --dsw-alias-button-floating-hover: #3c3c3f;
+  --dsw-alias-state-success-primary: #89d185;
+  --dsw-alias-state-warning-primary: #cca700;
+  --dsw-alias-state-error-primary: #f14c4c;
+  --dsw-alias-state-info-primary: #3794ff;
+}
+.dsh-files-overlay[data-wb-theme="one-dark"] {
+  --dsw-alias-bg-base: #282c34;
+  --dsw-alias-bg-elevated: #21252b;
+  --dsw-alias-label-primary: #abb2bf;
+  --dsw-alias-label-secondary: #9aa1ad;
+  --dsw-alias-label-tertiary: #7f848e;
+  --dsw-alias-border-l1: #3b4048;
+  --dsw-alias-border-l2: #4b5263;
+  --dsw-alias-interactive-bg-hover: rgba(255,255,255,0.07);
+  --dsw-alias-interactive-bg-active: rgba(255,255,255,0.11);
+  --dsw-alias-button-floating-fill: #2c313a;
+  --dsw-alias-button-floating-hover: #3a4049;
+  --dsw-alias-state-success-primary: #98c379;
+  --dsw-alias-state-warning-primary: #e5c07b;
+  --dsw-alias-state-error-primary: #e06c75;
+  --dsw-alias-state-info-primary: #61afef;
+}
+.dsh-files-overlay[data-wb-theme="vs"] {
+  --dsw-alias-bg-base: #ffffff;
+  --dsw-alias-bg-elevated: #f3f3f3;
+  --dsw-alias-label-primary: #1f1f1f;
+  --dsw-alias-label-secondary: #3b3b3b;
+  --dsw-alias-label-tertiary: #6e6e6e;
+  --dsw-alias-border-l1: #e5e5e5;
+  --dsw-alias-border-l2: #d4d4d4;
+  --dsw-alias-interactive-bg-hover: rgba(0,0,0,0.06);
+  --dsw-alias-interactive-bg-active: rgba(0,0,0,0.1);
+  --dsw-alias-button-floating-fill: #f3f3f3;
+  --dsw-alias-button-floating-hover: #e8e8e8;
+  --dsw-alias-state-success-primary: #107c10;
+  --dsw-alias-state-warning-primary: #b89500;
+  --dsw-alias-state-error-primary: #d13438;
+  --dsw-alias-state-info-primary: #0078d4;
+}
+.dsh-files-overlay[data-wb-theme="github-light"] {
+  --dsw-alias-bg-base: #ffffff;
+  --dsw-alias-bg-elevated: #f6f8fa;
+  --dsw-alias-label-primary: #1f2328;
+  --dsw-alias-label-secondary: #424a53;
+  --dsw-alias-label-tertiary: #656d76;
+  --dsw-alias-border-l1: #d8dee4;
+  --dsw-alias-border-l2: #c8d1da;
+  --dsw-alias-interactive-bg-hover: rgba(9,30,66,0.08);
+  --dsw-alias-interactive-bg-active: rgba(9,30,66,0.13);
+  --dsw-alias-button-floating-fill: #f6f8fa;
+  --dsw-alias-button-floating-hover: #eaeef2;
+  --dsw-alias-state-success-primary: #1a7f37;
+  --dsw-alias-state-warning-primary: #9a6700;
+  --dsw-alias-state-error-primary: #cf222e;
+  --dsw-alias-state-info-primary: #0969da;
+}
 .dsh-files-overlay {
   position: absolute; inset: 0; z-index: 30;
   pointer-events: auto;
@@ -1152,6 +1290,7 @@ function apply(ctx) {
 .dsh-files-drawer {
   height: 100%;
   position: relative;
+  overflow: hidden;
   background: var(--dsw-alias-bg-base, #141416);
   border-left: 1px solid var(--dsw-alias-border-l2, #2a2a2e);
   box-shadow: -12px 0 32px rgba(0,0,0,0.35);
@@ -1329,18 +1468,43 @@ function clsx(...parts) {
 // closing the drawer keeps the tree expansion and open files intact.
 
 const explorerState = {
-	byRoot: new Map() // workspace root -> { openFiles, activePath, expanded: Set<path>, children: Map<path, entries>, touched }
+	// Per-session, not per-root: several sessions may share one workspace, and
+	// each session keeps its own file tabs, active file, tree expansion, etc.
+	bySession: /* @__PURE__ */ new Map() // sessionId -> { root, openFiles, activePath, expanded: Set, children: Map, touched, preview, diffView }
 };
 
-function explorerStateFor(root, sessionId) {
+function explorerStateFor(sessionId, root) {
 	if (!root) return null;
-	const key = root;
-	let entry = explorerState.byRoot.get(key);
+	const key = sessionId ?? "";
+	let entry = explorerState.bySession.get(key);
 	if (entry === void 0) {
-		entry = { openFiles: [], activePath: null, expanded: /* @__PURE__ */ new Set(), children: /* @__PURE__ */ new Map(), touched: false, sessionId };
-		explorerState.byRoot.set(key, entry);
+		entry = { root, openFiles: [], activePath: null, expanded: /* @__PURE__ */ new Set(), children: /* @__PURE__ */ new Map(), touched: false, preview: void 0, diffView: null };
+		explorerState.bySession.set(key, entry);
 	}
-	entry.sessionId = sessionId;
+	entry.root = root;
+	return entry;
+}
+
+/**
+ * Panel UI state keyed by session (workspace): GitPanel and GrepPanel are
+ * conditionally rendered (unmount on activity-bar switches and remounts), so
+ * their local state lives here instead — switching views or workspaces never
+ * resets them.
+ */
+const panelState = {
+	bySession: /* @__PURE__ */ new Map() // sessionId -> { git: {...}, grep: {...} }
+};
+
+function panelEntryFor(sessionId) {
+	const sid = sessionId ?? "";
+	let entry = panelState.bySession.get(sid);
+	if (entry === void 0) {
+		entry = {
+			git: { collapsed: {}, logExpanded: {}, logFiles: {}, commitMsg: "", showLog: false, commits: [] },
+			grep: { query: "", replaceText: "", caseSensitive: false, wholeWord: false, useRegex: false, context: 0, excludes: DEFAULT_EXCLUDES, includes: "", collapsed: {} }
+		};
+		panelState.bySession.set(sid, entry);
+	}
 	return entry;
 }
 
@@ -1635,6 +1799,7 @@ function TreeNode({ node, depth, activePath, onOpen, sessionId, store }) {
 		if (store) {
 			if (next) store.expanded.add(node.path);
 			else store.expanded.delete(node.path);
+			schedulePersist();
 		}
 	};
 
@@ -1685,6 +1850,17 @@ function TreeNode({ node, depth, activePath, onOpen, sessionId, store }) {
 function FilesView(props) {
 	const [root, setRoot] = useState(null);
 	const [rootError, setRootError] = useState(null);
+	const [treeVersion, setTreeVersion] = useState(0); // bump to force a tree re-list
+	// Drawer visibility: polling loops (tree / mtime / git) pause while the
+	// drawer is hidden — the component stays mounted (terminal pty!), only
+	// the network activity stops. Declared early: several effects below
+	// reference it in their dependency arrays.
+	const [drawerOpen, setDrawerOpen] = useState(drawerState.open);
+	useEffect(() => subscribeDrawer(() => setDrawerOpen(drawerState.open)), []);
+	// Set when the user opens a file before the workspace root has loaded;
+	// the root effect then skips restoring stored state (files/diff view)
+	// so it cannot clobber the user's just-made choice.
+	const userOpenedBeforeRootRef = useRef(false);
 	const [activePath, setActivePathState] = useState(null);
 	const [openFiles, setOpenFilesState] = useState([]); // [{ path, text, dirty, savedText }]
 	const [saveError, setSaveError] = useState(null);
@@ -1701,15 +1877,69 @@ function FilesView(props) {
 		setRoot(null);
 		setRootError(null);
 		setSaveError(null);
+		userOpenedBeforeRootRef.current = false;
 		fsFetch("/root", sessionId).then((b) => {
 			setRoot(b.root);
+			// Always point the LSP at the best root we have: the real session
+			// cwd when resolvable, else the fallback. Waiting forever for a
+			// "real" root leaves the LSP permanently uninitialized when the
+			// session has no cwd; a later root change rebuilds cleanly.
 			lsp.setWorkspaceRoot(b.root);
 			lsp.setFileLoader((path) => fsRead(path, sessionId).then((r) => r.text));
-			const store = explorerStateFor(b.root, sessionId);
+			const store = explorerStateFor(sessionId, b.root);
 			storeRef.current = store;
 			if (store) {
-				setOpenFilesState(store.openFiles);
-				setActivePathState(store.activePath);
+				// The user may have opened a file while the root was still
+				// loading (drawer just opened): restoring the stored files /
+				// diff view would clobber that choice (e.g. resurrecting a
+				// stale diff over the freshly opened file).
+				if (!userOpenedBeforeRootRef.current) {
+					setOpenFilesState(store.openFiles);
+					setActivePathState(store.activePath);
+					setPreviewState(store.preview ?? false);
+					setDiffViewState(store.diffView ?? null);
+					// Oversized unsaved buffers could not be snapshotted:
+					// surface that instead of silently dropping the edits.
+					if (store.openFiles.some((f) => f.lostUnsaved === true)) {
+						setSaveError("部分文件的未保存内容因超过快照上限未恢复，已从磁盘重新加载");
+					}
+					// Reload the contents of files restored from a snapshot.
+					store.openFiles.filter((f) => f.loading).forEach((f) => {
+						fsRead(f.path, sessionId).then(({ text, mtimeMs }) => {
+							setOpenFilesState((cur) => cur.map((x) => x.path === f.path ? { ...x, text, dirty: false, savedText: text, mtimeMs, loading: false, diskChanged: false } : x));
+						}).catch((error) => {
+							setOpenFilesState((cur) => cur.map((x) => x.path === f.path ? { ...x, loading: false, readError: error.message } : x));
+						});
+					});
+					// Dirty buffers restored from the snapshot: keep the unsaved
+					// text but learn the disk baseline for save/dirty tracking.
+					store.openFiles.filter((f) => f.dirty === true).forEach((f) => {
+						fsRead(f.path, sessionId).then(({ text, mtimeMs }) => {
+							setOpenFilesState((cur) => cur.map((x) => x.path === f.path ? { ...x, savedText: text, mtimeMs, diskChanged: false } : x));
+						}).catch(() => {});
+					});
+				} else {
+					// The user already opened files before the root arrived:
+					// adopt that state into the store so it persists — and
+					// clear the stale stored diffView/preview (their UI state
+					// was never applied, so they must not be written back).
+					setOpenFilesState((cur) => {
+						if (storeRef.current) storeRef.current.openFiles = cur;
+						return cur;
+					});
+					setActivePathState((cur) => {
+						if (storeRef.current) storeRef.current.activePath = cur;
+						return cur;
+					});
+					setDiffViewState((cur) => {
+						if (storeRef.current) storeRef.current.diffView = cur;
+						return cur;
+					});
+					setPreviewState((cur) => {
+						if (storeRef.current) storeRef.current.preview = cur;
+						return cur;
+					});
+				}
 			}
 			// A chat file link may have opened the drawer: honor the pending
 			// path once the workspace root is known.
@@ -1725,9 +1955,11 @@ function FilesView(props) {
 	// Keep the store's file list in sync whenever it changes (open/close/edit).
 	useEffect(() => {
 		if (storeRef.current) storeRef.current.openFiles = openFiles;
+		schedulePersist();
 	}, [openFiles]);
 	useEffect(() => {
 		if (storeRef.current) storeRef.current.activePath = activePath;
+		schedulePersist();
 	}, [activePath]);
 
 	const setActivePath = (next) => {
@@ -1753,9 +1985,18 @@ function FilesView(props) {
 
 	const openFile = (path, line) => {
 		if (typeof line === "number") pendingLineRef.current = line;
+		// Opening a file leaves any diff view (a persisted diffView would
+		// otherwise keep the editor area stuck on the old diff).
+		userOpenedBeforeRootRef.current = true;
+		setDiffView(null);
 		setActivePath(path);
-		// VSCode-like: markdown opens straight into preview mode.
-		setPreview(mapLang(path) === "markdown");
+		// VSCode-like: markdown opens into preview mode, unless the user has
+		// explicitly switched this workspace's markdown to edit mode (the
+		// persisted per-workspace preview preference wins over the default).
+		// Non-markdown files only flip the local state — they must NOT write
+		// the persisted preference (that would erase the md preference).
+		if (mapLang(path) === "markdown") setPreview(storeRef.current?.preview !== false);
+		else setPreviewState(false);
 		setOpenFiles((current) => {
 			if (current.some((f) => f.path === path)) return current;
 			return [...current, { path, text: "", dirty: false, savedText: "", mtimeMs: null, loading: true }];
@@ -1769,6 +2010,8 @@ function FilesView(props) {
 	};
 
 	const closeFile = (path) => {
+		const file = openFiles.find((f) => f.path === path);
+		if (file?.dirty && !window.confirm(`"${path.split(/[\\/]/).pop()}" 有未保存的更改，确定关闭？`)) return;
 		setOpenFiles((current) => current.filter((f) => f.path !== path));
 		setActivePath((currentActive) => {
 			if (currentActive !== path) return currentActive;
@@ -1803,8 +2046,7 @@ function FilesView(props) {
 	};
 	saveFileRef.current = saveFile;
 
-	// Re-read a file from disk, honoring a dirty editor buffer by discarding
-	// the local changes (the user asked to reload).
+	// Re-read a file from disk, honoring a dirty editor buffer by discarding the local changes (the user asked to reload).
 	const reloadFromDisk = async (path) => {
 		const file = openFiles.find((f) => f.path === path);
 		if (!file) return;
@@ -1816,34 +2058,92 @@ function FilesView(props) {
 		}
 	};
 
+	// Clear the tree's cached listings and re-mount it so external file
+	// changes (created/deleted/renamed on disk) become visible.
+	const refreshTree = () => {
+		const store = storeRef.current;
+		if (store) store.children.clear();
+		setTreeVersion((v) => v + 1);
+	};
+
+	// Lightweight disk-change detection: poll the root listing; when its
+	// signature differs from the cached one, refresh the tree.
+	useEffect(() => {
+		if (!root || !drawerOpen) return;
+		const timer = window.setInterval(async () => {
+			try {
+				const entries = await fsList(root, sessionId);
+				const cached = storeRef.current?.children.get(root);
+				const sig = (list) => (list ?? []).map((e) => `${e.kind}:${e.name}`).join("|");
+				if (cached && sig(cached) !== sig(entries)) refreshTree();
+			} catch { /* transient read error: skip this tick */ }
+		}, 10000);
+		return () => window.clearInterval(timer);
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [root, sessionId, drawerOpen]);
+
 	const active = openFiles.find((f) => f.path === activePath) ?? null;
 	savePathRef.current = activePath;
+	// Latest sessionId for long-lived editor closures (F12 jump loads etc.).
+	const sessionIdRef = useRef(sessionId);
+	sessionIdRef.current = sessionId;
 	const pendingLineRef = useRef(null);
 	const lang = active ? mapLang(active.path) : undefined;
 	const editorRef = useRef(null);
 	const isMarkdown = active ? mapLang(active.path) === "markdown" : false;
-	const [preview, setPreview] = useState(false);
-	const [diffView, setDiffView] = useState(null); // { path, revA, revB, label } — right-side Monaco diff view
+	// Preview/diff-view persist per workspace in the explorer store; the
+	// store loads asynchronously, so the root effect re-seeds these states.
+	const [preview, setPreviewState] = useState(false);
+	const [diffView, setDiffViewState] = useState(null); // { path, revA, revB, label } — right-side Monaco diff view
+	const setPreview = (value) => {
+		setPreviewState(value);
+		if (storeRef.current) storeRef.current.preview = value;
+		schedulePersist();
+	};
+	const setDiffView = (value) => {
+		setDiffViewState(value);
+		if (storeRef.current) storeRef.current.diffView = value;
+		schedulePersist();
+	};
 	const diffEditorHostRef = useRef(null);
 	const diffEditorRef = useRef(null);
 	const diffSeqRef = useRef(0);
 	const [theme, setTheme] = useState(drawerState.theme);
 	useEffect(() => subscribeDrawer(() => setTheme(drawerState.theme)), []);
+	// A global replace may have rewritten a file that is open here: pull the
+	// updated buffer from the shared store so the editor shows the result.
+	useEffect(() => subscribeDrawer(() => {
+		if (!drawerState.filesDirty) return;
+		drawerState.filesDirty = false;
+		const store = storeRef.current;
+		if (!store) return;
+		setOpenFilesState([...store.openFiles]);
+	}), []);
 	const [lspStatus, setLspStatus] = useState(lsp.getLspStatus());
 	useEffect(() => lsp.onLspStatus(setLspStatus), []);
+	const [lspStatuses, setLspStatuses] = useState(lsp.getLspStatuses());
+	useEffect(() => lsp.onLspStatus(() => setLspStatuses(lsp.getLspStatuses())), []);
 	const [activityView, setActivityView] = useState(drawerState.activityView);
-	const [terminalOpen, setTerminalOpen] = useState(false);
 	const [gitCount, setGitCount] = useState(drawerState.gitCount);
 	useEffect(() => subscribeDrawer(() => setGitCount(drawerState.gitCount)), []);
-	// First open mounts the terminal (visible); later toggles only hide/show.
-	const [terminalEverOpened, setTerminalEverOpened] = useState(false);
+	// Terminal visibility lives in module state: a FilesView remount (session
+	// switch) must not hide the panel or forget that a terminal exists — the
+	// pty keeps running in termRegistry regardless.
+	const [terminalOpen, setTerminalOpenState] = useState(terminalState.open);
+	const [terminalEverOpened, setTerminalEverOpenedState] = useState(terminalState.everOpened);
 	const toggleTerminal = () => {
-		if (!terminalEverOpened) setTerminalEverOpened(true);
-		setTerminalOpen((v) => !v);
+		terminalState.everOpened = true;
+		terminalState.open = !terminalState.open;
+		if (terminalState.open) drawerState.termFocusSeq++; // ask terminals to focus
+		setTerminalEverOpenedState(true);
+		setTerminalOpenState(terminalState.open);
+		schedulePersist();
+		for (const listener of drawerState.listeners) listener();
 	};
 	const setActivity = (view) => {
 		drawerState.activityView = view;
 		setActivityView(view);
+		schedulePersist();
 	};
 
 	// Quick-open search (Ctrl+P): query state, results, and keyboard nav.
@@ -1858,11 +2158,13 @@ function FilesView(props) {
 
 	// Ctrl+P: quick file search; Ctrl+`: toggle terminal; Ctrl+Shift+F:
 	// global find; Ctrl+Shift+H: global find with replace (VSCode-style).
+	// All of these open the drawer first when it is closed.
 	useEffect(() => {
 		const onKeyDown = (event) => {
 			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "p") {
 				event.preventDefault();
 				event.stopPropagation();
+				if (!drawerState.open) setFilesDrawer(true);
 				setSearchOpen(true);
 				setSearchQuery("");
 				setSearchResults([]);
@@ -1871,16 +2173,19 @@ function FilesView(props) {
 			} else if ((event.ctrlKey || event.metaKey) && (event.key === "`" || event.key === "~")) {
 				event.preventDefault();
 				event.stopPropagation();
+				if (!drawerState.open) setFilesDrawer(true);
 				toggleTerminal();
 			} else if ((event.ctrlKey || event.metaKey) && event.shiftKey && (event.key === "F" || event.key === "f")) {
 				event.preventDefault();
 				event.stopPropagation();
+				if (!drawerState.open) setFilesDrawer(true);
 				setActivity("search");
 				drawerState.grepFocus = "find";
 				for (const listener of drawerState.listeners) listener();
 			} else if ((event.ctrlKey || event.metaKey) && event.shiftKey && (event.key === "H" || event.key === "h")) {
 				event.preventDefault();
 				event.stopPropagation();
+				if (!drawerState.open) setFilesDrawer(true);
 				setActivity("search");
 				drawerState.grepFocus = "replace";
 				for (const listener of drawerState.listeners) listener();
@@ -1888,6 +2193,7 @@ function FilesView(props) {
 				// Ctrl+Shift+G: open Source Control view (VSCode shortcut).
 				event.preventDefault();
 				event.stopPropagation();
+				if (!drawerState.open) setFilesDrawer(true);
 				setActivity("git");
 			}
 		};
@@ -1937,7 +2243,10 @@ function FilesView(props) {
 	// Poll the active file's mtime; when the disk copy changed, flag it so the
 	// user can choose to reload (only surfaces when not dirty from our side).
 	useEffect(() => {
-		if (!active || !active.path || active.loading) return;
+		// mtimeMs === null means no disk baseline yet (e.g. a file opened via
+		// F12 jump): comparing null against the real mtime would falsely flag
+		// "disk changed", so skip those. Paused while the drawer is hidden.
+		if (!active || !active.path || active.loading || active.mtimeMs === null || !drawerOpen) return;
 		const timer = window.setInterval(() => {
 			fsRead(active.path, sessionId).then(({ mtimeMs }) => {
 				if (mtimeMs !== active.mtimeMs) {
@@ -1947,30 +2256,15 @@ function FilesView(props) {
 		}, 5000);
 		return () => window.clearInterval(timer);
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [active?.path, active?.mtimeMs]);
+	}, [active?.path, active?.mtimeMs, drawerOpen]);
 
-	// Create the Monaco editor bound to the active file; recreated on file
-	// switch so the container is always mounted when this runs. The model
-	// carries the real file URI so the LSP server can address it.
+	// Create the Monaco editor ONCE (per mount / diff-view toggle). Switching
+	// files only swaps models — recreating the editor per file caused visible
+	// lag and flicker on every tab switch. The model carries the real file URI
+	// so the LSP server can address it.
 	useEffect(() => {
 		if (!monaco || !editorHostRef.current) return;
-		const el = editorHostRef.current;
-		let model = null;
-		if (active) {
-			// The model URI is a Monaco-internal handle only. The LSP layer
-			// uses the attached disk path (attachModelPath) to build canonical
-			// file:///G:/... URIs, because Monaco's Uri stringification mangles
-			// Windows drive letters (file:///g%3A/...).
-			const uri = monaco.Uri.from({
-				scheme: "file",
-				path: "/" + String(active.path).replace(/\\/g, "/").replace(/^\/+/, "")
-			});
-			model = monaco.editor.getModel(uri) ?? monaco.editor.createModel(active.text, mapLang(active.path), uri);
-			lsp.attachModelPath(model, active.path);
-			if (model.getValue() !== active.text) model.setValue(active.text);
-		}
-		const editor = monaco.editor.create(el, {
-			model,
+		const editor = monaco.editor.create(editorHostRef.current, {
 			readOnly: false,
 			automaticLayout: true,
 			minimap: { enabled: true },
@@ -1985,26 +2279,90 @@ function FilesView(props) {
 			lineNumbersMinChars: 3
 		});
 		editorRef.current = editor;
-		if (active && model) lsp.lspDidOpen(monaco, model);
+		let changeTimer = null;
 		const onChange = editor.onDidChangeModelContent(() => {
+			const path = savePathRef.current; // latest active path (ref, not closure)
 			const value = editor.getValue();
-			setOpenFiles((current) => current.map((f) => f.path === activePath ? { ...f, text: value, dirty: value !== f.savedText } : f));
-			if (model) lsp.lspDidChange(monaco, model);
+			setOpenFiles((current) => current.map((f) => f.path === path ? { ...f, text: value, dirty: value !== f.savedText } : f));
+			// Debounce the LSP sync: full-text didChange per keystroke is
+			// wasteful for large files (150ms window merges bursts).
+			const model = editor.getModel();
+			if (changeTimer !== null) clearTimeout(changeTimer);
+			changeTimer = setTimeout(() => {
+				changeTimer = null;
+				if (model && monaco) lsp.lspDidChange(monaco, model);
+			}, 150);
 		});
 		// Ctrl+S must see the LATEST saveFile/openFiles: the command is bound
 		// once per editor, so capture through refs instead of closures.
 		editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-			const path = savePathRef.current ?? activePath;
+			const path = savePathRef.current;
 			saveFileRef.current?.(path);
 		});
+		// F12 go-to-definition: Monaco standalone lacks the VS Code
+		// `editor.action.goToDefinition` command, so drive the LSP manually.
+		editor.addCommand(monaco.KeyCode.F12, () => {
+			lsp.goToDefinition(monaco, editor);
+		});
+		// A cross-file jump sets a new model on the editor: surface the
+		// target as a normal open tab, loaded through the standard path so
+		// it gets a real disk baseline (savedText/mtimeMs) for save & dirty
+		// tracking — never bless cached-model content as "saved".
+		editor.onDidChangeModel(() => {
+			const m = editor.getModel();
+			if (!m) return;
+			const path = lsp.modelPath(m);
+			if (!path) return;
+			setOpenFiles((current) => {
+				if (current.some((f) => f.path === path)) return current;
+				return [...current, { path, text: m.getValue(), dirty: false, savedText: "", mtimeMs: null, loading: true }];
+			});
+			setActivePath(path);
+			const sid = sessionIdRef.current;
+			fsRead(path, sid).then(({ text, mtimeMs }) => {
+				setOpenFiles((cur) => cur.map((f) => f.path === path ? { ...f, text, dirty: false, savedText: text, mtimeMs, loading: false, diskChanged: false } : f));
+			}).catch((error) => {
+				setOpenFiles((cur) => cur.map((f) => f.path === path ? { ...f, loading: false, readError: error.message } : f));
+			});
+		});
 		return () => {
+			if (changeTimer !== null) clearTimeout(changeTimer);
 			onChange.dispose();
-			if (model) lsp.lspDidClose(monaco, model);
 			editor.dispose();
 			editorRef.current = null;
 		};
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [monaco, activePath, Boolean(diffView)]);
+	}, [monaco, Boolean(diffView), Boolean(active)]);
+
+	// Bind the editor to the active file: reuse the cached model when
+	// available (per-file URIs), sync content, and keep LSP doc lifecycle in
+	// step (didClose old / didOpen new).
+	useEffect(() => {
+		const editor = editorRef.current;
+		if (!editor || !monaco || !active || active.loading) return;
+		const uri = monaco.Uri.from({
+			scheme: "file",
+			path: "/" + String(active.path).replace(/\\/g, "/").replace(/^\/+/, "")
+		});
+		let model = monaco.editor.getModel(uri) ?? monaco.editor.createModel(active.text, mapLang(active.path), uri);
+		lsp.attachModelPath(model, active.path);
+		if (model.getValue() !== active.text) model.setValue(active.text);
+		const prevModel = editor.getModel();
+		if (prevModel && prevModel !== model) lsp.lspDidClose(monaco, prevModel);
+		editor.setModel(model);
+		lsp.lspDidOpen(monaco, model);
+		// Jump to a requested line (global search results) once content is in.
+		const line = pendingLineRef.current;
+		if (typeof line === "number") {
+			pendingLineRef.current = null;
+			const maxLine = model.getLineCount() ?? line;
+			const target = Math.min(Math.max(line, 1), maxLine);
+			editor.revealLineInCenter(target);
+			editor.setPosition({ lineNumber: target, column: 1 });
+			editor.focus();
+		}
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [monaco, active?.path, active?.text, active?.loading, Boolean(diffView)]);
 
 	// Apply the persisted theme whenever it changes.
 	useEffect(() => {
@@ -2020,6 +2378,10 @@ function FilesView(props) {
 		const seq = ++diffSeqRef.current;
 		const original = monaco.editor.createModel("", "text/plain");
 		const modified = monaco.editor.createModel("", mapLang(diffView.path));
+		// The modified side is a real workspace file: attach its path and
+		// announce it to the LSP so hover/definition/references work inside
+		// the diff view too (and no garbage inmemory:// URI reaches the wire).
+		lsp.attachModelPath(modified, diffView.path);
 		const editor = monaco.editor.createDiffEditor(diffEditorHostRef.current, {
 			automaticLayout: true,
 			readOnly: true,
@@ -2056,9 +2418,11 @@ function FilesView(props) {
 			if (seq !== diffSeqRef.current) return;
 			original.setValue(a);
 			modified.setValue(b);
+			lsp.lspDidOpen(monaco, modified, "diff");
 		})();
 		return () => {
 			diffSeqRef.current++;
+			lsp.lspDidClose(monaco, modified, "diff");
 			editor.dispose();
 			original.dispose();
 			modified.dispose();
@@ -2071,26 +2435,9 @@ function FilesView(props) {
 		diffEditorRef.current?.updateOptions({ theme });
 	}, [theme]);
 
-	// Sync the editor to the active file: set the loaded text once it arrives.
-	useEffect(() => {
-		const editor = editorRef.current;
-		if (!editor || !active || !monaco || active.loading) return;
-		if (editor.getValue() !== active.text) editor.setValue(active.text);
-		// Jump to a requested line (global search results) once content is in.
-		const line = pendingLineRef.current;
-		if (typeof line === "number") {
-			pendingLineRef.current = null;
-			const maxLine = editor.getModel()?.getLineCount() ?? line;
-			const target = Math.min(Math.max(line, 1), maxLine);
-			editor.revealLineInCenter(target);
-			editor.setPosition({ lineNumber: target, column: 1 });
-			editor.focus();
-		}
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [active?.path, active?.text, active?.loading, monaco, Boolean(diffView)]);
-
 	const treeRoot = root
 		? h(TreeNode, {
+			key: treeVersion,
 			node: { name: root.split(/[\\/]/).pop() || "workspace", path: root, kind: "dir" },
 			depth: 0,
 			activePath,
@@ -2135,12 +2482,18 @@ function FilesView(props) {
 		),
 		h("div", { className: "dsh-files-sidebar" },
 			activityView === "git"
-				? h(GitPanel, { sessionId, onOpenFile: openFile, onOpenDiff: setDiffView })
+				? h(GitPanel, { sessionId, open: drawerOpen, onOpenFile: openFile, onOpenDiff: setDiffView })
 				: activityView === "search"
 					? h(GrepPanel, { sessionId, onOpenFile: openFile })
 					: h("div", { className: "dsh-files-tree-panel" },
 						h("div", { className: "dsh-files-sidebar-title" },
 							h("span", { className: "dsh-files-sidebar-title-text" }, root || "workspace"),
+							h("button", {
+								type: "button",
+								className: "dsh-files-close",
+								title: "刷新文件树",
+								onClick: refreshTree
+							}, h(Primitives.IconRefreshOutline16, { size: 13 })),
 							typeof onClose === "function"
 								? h("button", { type: "button", className: "dsh-files-close", onClick: onClose, title: "关闭 (Esc)" },
 									h(Primitives.IconCloseOutline16, { size: 14 }))
@@ -2223,50 +2576,6 @@ function FilesView(props) {
 					)
 				)
 				: null,
-			h("div", { className: "dsh-files-statusbar" },
-				h("span", { className: "dsh-files-status-path" },
-					h("span", { className: clsx("dsh-lsp-dot", `dsh-lsp-dot-${lspStatus}`), title: `C# LSP: ${lspStatus}` }),
-					active ? active.path : "未打开文件"
-				),
-				h("span", { className: "dsh-files-status-right" },
-					active && active.diskChanged
-						? h("span", { className: "dsh-files-disk-hint" },
-							"磁盘已变更",
-							h("button", {
-								type: "button",
-								className: "dsh-files-reload",
-								title: "从磁盘重新加载",
-								onClick: () => reloadFromDisk(active.path)
-							}, h(Primitives.IconRefreshOutline16, { size: 13 }))
-						)
-						: null,
-					active && active.dirty ? h("span", { className: "dsh-files-dirty-hint" }, "未保存 · Ctrl+S") : null,
-					saveError ? h("span", { className: "dsh-files-save-error" }, saveError) : null,
-					isMarkdown
-						? h("button", {
-							type: "button",
-							className: clsx("dsh-files-preview-toggle", preview && "dsh-files-preview-toggle-active"),
-							onClick: () => setPreview(!preview)
-						}, preview ? "编辑" : "预览")
-						: null,
-					h("select", {
-						className: "dsh-files-theme",
-						value: theme,
-						title: "编辑器主题",
-						onChange: (e) => {
-							drawerState.theme = e.target.value;
-							for (const listener of drawerState.listeners) listener();
-						}
-					}, MONACO_THEMES.map((t) => h("option", { key: t.id, value: t.id }, t.label))),
-					h("button", {
-						className: "dsh-files-save",
-						type: "button",
-						disabled: !active || !active.dirty,
-						title: "保存 (Ctrl+S)",
-						onClick: () => active && saveFile(active.path)
-					}, h(Primitives.IconCheckOutline16, { size: 14 }))
-				)
-			),
 			h("div", { className: "dsh-files-editor" },
 				diffView
 					? h("div", { className: "dsh-files-diff" },
@@ -2324,7 +2633,61 @@ function FilesView(props) {
 				},
 					h(TerminalView, { sessionId })
 				)
-				: null
+				: null,
+		// VSCode-style status bar: always at the very bottom of the drawer,
+		// below the editor AND the terminal panel. Left: LSP + file; right:
+		// hints, preview toggle, theme, save.
+		h("div", { className: "dsh-files-statusbar" },
+			h("span", {
+				className: "dsh-status-item",
+				title: `语言服务 (LSP): ${lspStatus}\n${Object.entries(lspStatuses).map(([url, s]) => `${url.includes("lsp-ts") ? "TypeScript" : "C#"}: ${s}`).join("\n") || "（未启动）"}`
+			},
+				h("span", { className: clsx("dsh-lsp-dot", `dsh-lsp-dot-${lspStatus}`) }),
+				h("span", null, `LSP: ${lspStatus}`)
+			),
+			h("span", { className: "dsh-status-item dsh-status-path", title: active?.path ?? "" },
+				h("span", null, active ? active.path.split(/[\\/]/).pop() : "未打开文件")
+			),
+			h("span", { className: "dsh-files-status-right" },
+				active && active.diskChanged
+					? h("span", { className: "dsh-status-item dsh-files-disk-hint" },
+						"磁盘已变更",
+						h("button", {
+							type: "button",
+							className: "dsh-files-reload",
+							title: "从磁盘重新加载",
+							onClick: () => reloadFromDisk(active.path)
+						}, h(Primitives.IconRefreshOutline16, { size: 13 }))
+					)
+					: null,
+				active && active.dirty ? h("span", { className: "dsh-status-item dsh-files-dirty-hint" }, "未保存 · Ctrl+S") : null,
+				saveError ? h("span", { className: "dsh-status-item dsh-files-save-error" }, saveError) : null,
+				isMarkdown
+					? h("button", {
+						type: "button",
+						className: clsx("dsh-files-preview-toggle", preview && "dsh-files-preview-toggle-active"),
+						onClick: () => setPreview(!preview)
+					}, preview ? "编辑" : "预览")
+					: null,
+				h("select", {
+					className: "dsh-files-theme",
+					value: theme,
+					title: "主题 (应用于整个工作台)",
+					onChange: (e) => {
+						drawerState.theme = e.target.value;
+						schedulePersist();
+						for (const listener of drawerState.listeners) listener();
+					}
+				}, MONACO_THEMES.map((t) => h("option", { key: t.id, value: t.id }, t.label))),
+				h("button", {
+					className: "dsh-files-save",
+					type: "button",
+					disabled: !active || !active.dirty,
+					title: "保存 (Ctrl+S)",
+					onClick: () => active && saveFile(active.path)
+				}, h(Primitives.IconCheckOutline16, { size: 14 }))
+			)
+		)
 		)
 	);
 }
@@ -2347,24 +2710,126 @@ function GitStatusLetter({ letter, staged }) {
 	}, GIT_STATUS_LABELS[letter] ?? letter);
 }
 
-function GitPanel({ sessionId, onOpenFile, onOpenDiff }) {
+function GitPanel({ sessionId, open = true, onOpenFile, onOpenDiff }) {
 	const [state, setState] = useState(null);
 	const [error, setError] = useState(null);
 	const [busy, setBusy] = useState(false);
-	const [commitMsg, setCommitMsg] = useState("");
 	const [commitBusy, setCommitBusy] = useState(false);
 	const [branchMenu, setBranchMenu] = useState(false);
 	const [branches, setBranches] = useState([]);
 	const [newBranchName, setNewBranchName] = useState("");
-	const [showLog, setShowLog] = useState(false);
-	const [commits, setCommits] = useState([]);
-	const [logExpanded, setLogExpanded] = useState({}); // hash -> true
-	const [logFiles, setLogFiles] = useState({}); // hash -> [{status, path, oldPath}]
 	const [confirmDiscardAll, setConfirmDiscardAll] = useState(false);
 	const [actionBusy, setActionBusy] = useState(null); // "pull" | "push" | "sync" | ...
 	const [moreMenu, setMoreMenu] = useState(false); // header "…" dropdown
 	const [commitMore, setCommitMore] = useState(false); // commit "…" dropdown
-	const [collapsed, setCollapsed] = useState({}); // group name -> true
+
+	// Click-outside closes the dropdowns (header "…", commit "…", branch).
+	const gitRootRef = useRef(null);
+	const menuOpen = moreMenu || commitMore || branchMenu;
+	useEffect(() => {
+		if (!menuOpen) return;
+		const onDocClick = (event) => {
+			if (gitRootRef.current?.contains(event.target)) return;
+			if (moreMenu) setMoreMenu(false);
+			if (commitMore) setCommitMore(false);
+			if (branchMenu) setBranchMenu(false);
+		};
+		document.addEventListener("click", onDocClick);
+		return () => document.removeEventListener("click", onDocClick);
+	}, [menuOpen, moreMenu, commitMore, branchMenu]);
+
+	// History pane height: persisted, drag-resizable.
+	const [historyH, setHistoryH] = useState(drawerState.historyHeight);
+	const historyResizeRef = useRef(null);
+	const historyResizeHandlersRef = useRef(null);
+	if (historyResizeHandlersRef.current === null) {
+		historyResizeHandlersRef.current = {
+			onMove: (event) => {
+				const drag = historyResizeRef.current;
+				if (!drag) return;
+				const next = clampHistoryHeight(drag.startH + (drag.startY - event.clientY));
+				drawerState.historyHeight = next;
+				setHistoryH(next);
+				schedulePersist();
+			},
+			onUp: () => {
+				historyResizeRef.current = null;
+				document.body.style.cursor = "";
+				document.body.style.userSelect = "";
+				window.removeEventListener("pointermove", historyResizeHandlersRef.current.onMove);
+				window.removeEventListener("pointerup", historyResizeHandlersRef.current.onUp);
+			}
+		};
+	}
+	const historyResizeStart = (event) => {
+		event.preventDefault();
+		historyResizeRef.current = { startY: event.clientY, startH: historyH };
+		document.body.style.cursor = "row-resize";
+		document.body.style.userSelect = "none";
+		window.addEventListener("pointermove", historyResizeHandlersRef.current.onMove);
+		window.addEventListener("pointerup", historyResizeHandlersRef.current.onUp);
+	};
+	useEffect(() => () => {
+		// Unmount cleanup: restore cursor even if a drag was interrupted.
+		historyResizeRef.current = null;
+		document.body.style.cursor = "";
+		document.body.style.userSelect = "";
+		window.removeEventListener("pointermove", historyResizeHandlersRef.current.onMove);
+		window.removeEventListener("pointerup", historyResizeHandlersRef.current.onUp);
+	}, []);
+
+	// Persisted per-session panel UI: survives activity-bar switches, drawer
+	// close/reopen, workspace switches and page reloads (panelState + snapshot).
+	const gitUiRef = useRef(panelEntryFor(sessionId).git);
+	// Latest sessionId for async guards (stale git results after a switch).
+	const sidRef = useRef(sessionId);
+	sidRef.current = sessionId;
+	const [commitMsg, setCommitMsgState] = useState(gitUiRef.current.commitMsg);
+	const [logExpanded, setLogExpandedState] = useState(gitUiRef.current.logExpanded); // hash -> true
+	const [logFiles, setLogFilesState] = useState(gitUiRef.current.logFiles); // hash -> [{status, path, oldPath}]
+	const [collapsed, setCollapsedState] = useState(gitUiRef.current.collapsed); // group name -> true
+	const [showLog, setShowLogState] = useState(gitUiRef.current.showLog);
+	const [commits, setCommitsState] = useState(gitUiRef.current.commits);
+	useEffect(() => {
+		const git = panelEntryFor(sessionId).git;
+		gitUiRef.current = git;
+		setCommitMsgState(git.commitMsg);
+		setLogExpandedState(git.logExpanded);
+		setLogFilesState(git.logFiles);
+		setCollapsedState(git.collapsed);
+		setShowLogState(git.showLog);
+		setCommitsState(git.commits);
+	}, [sessionId]);
+	const setCommitMsg = (value) => {
+		gitUiRef.current.commitMsg = typeof value === "function" ? value(gitUiRef.current.commitMsg) : value;
+		setCommitMsgState(gitUiRef.current.commitMsg);
+		schedulePersist();
+	};
+	const setLogExpanded = (updater) => {
+		gitUiRef.current.logExpanded = typeof updater === "function" ? updater(gitUiRef.current.logExpanded) : updater;
+		setLogExpandedState(gitUiRef.current.logExpanded);
+		schedulePersist();
+	};
+	const setLogFiles = (updater) => {
+		gitUiRef.current.logFiles = typeof updater === "function" ? updater(gitUiRef.current.logFiles) : updater;
+		setLogFilesState(gitUiRef.current.logFiles);
+		schedulePersist();
+	};
+	const setCollapsed = (updater) => {
+		gitUiRef.current.collapsed = typeof updater === "function" ? updater(gitUiRef.current.collapsed) : updater;
+		setCollapsedState(gitUiRef.current.collapsed);
+		schedulePersist();
+	};
+	const setShowLog = (value) => {
+		gitUiRef.current.showLog = typeof value === "function" ? value(gitUiRef.current.showLog) : value;
+		setShowLogState(gitUiRef.current.showLog);
+		schedulePersist();
+	};
+	const setCommits = (value) => {
+		gitUiRef.current.commits = typeof value === "function" ? value(gitUiRef.current.commits) : value;
+		setCommitsState(gitUiRef.current.commits);
+		schedulePersist();
+	};
 
 	const refresh = useCallback(async () => {
 		setBusy(true);
@@ -2386,18 +2851,28 @@ function GitPanel({ sessionId, onOpenFile, onOpenDiff }) {
 
 	useEffect(() => { refresh(); }, [refresh]);
 
+	// Poll: external changes (another tool, the OS) never reach the panel
+	// otherwise. Cheap porcelain call every 15s; paused while the drawer is
+	// hidden (the component stays mounted for the terminal).
+	useEffect(() => {
+		if (!open) return;
+		const timer = window.setInterval(() => refresh(), 15000);
+		return () => window.clearInterval(timer);
+	}, [refresh, open]);
+
 	// Refresh on save events broadcast by the drawer.
 	useEffect(() => subscribeDrawer(() => { if (drawerState.gitDirty) { drawerState.gitDirty = false; refresh(); } }), [refresh]);
-
 	const expandCommit = async (hash) => {
 		const expanded = logExpanded[hash] === true;
 		setLogExpanded((s) => ({ ...s, [hash]: !expanded }));
 		if (!expanded && !logFiles[hash]) {
+			const sid = sessionId; // capture: the user may switch sessions mid-fetch
 			try {
-				const files = await gitLogFiles(hash, sessionId);
+				const files = await gitLogFiles(hash, sid);
+				if (sidRef.current !== sid) return; // stale result: drop it
 				setLogFiles((s) => ({ ...s, [hash]: files }));
 			} catch (e) {
-				setError(e.message);
+				if (sidRef.current === sid) setError(e.message);
 			}
 		}
 	};
@@ -2492,10 +2967,13 @@ function GitPanel({ sessionId, onOpenFile, onOpenDiff }) {
 		const next = !showLog;
 		setShowLog(next);
 		if (next) {
+			const sid = sessionId; // capture: session may switch mid-fetch
 			try {
-				setCommits(await gitLog(sessionId));
+				const commits = await gitLog(sid);
+				if (sidRef.current !== sid) return; // stale result: drop it
+				setCommits(commits);
 			} catch (e) {
-				setError(e.message);
+				if (sidRef.current === sid) setError(e.message);
 			}
 		} else {
 			setLogExpanded({});
@@ -2595,7 +3073,7 @@ function GitPanel({ sessionId, onOpenFile, onOpenDiff }) {
 		);
 	};
 
-	return h("div", { className: "dsh-git" },
+	return h("div", { className: "dsh-git", ref: gitRootRef },
 		// ── Header: branch + sync counts + more actions (VSCode SCM) ──
 		h("div", { className: "dsh-git-header" },
 			h("button", {
@@ -2721,73 +3199,51 @@ function GitPanel({ sessionId, onOpenFile, onOpenDiff }) {
 		hasConflicts
 			? h("div", { className: "dsh-git-conflict-banner" }, `${conflictEntries.length} 个文件存在合并冲突`)
 			: null,
-		showLog
-			? h("div", { className: "dsh-git-log" },
-				commits.map((c) => {
-					const expanded = logExpanded[c.hash] === true;
-					const files = logFiles[c.hash];
-					return h("div", { key: c.hash, className: "dsh-git-log-commit" },
-						h("div", { className: "dsh-git-log-item", onClick: () => expandCommit(c.hash) },
-							h("button", {
-								type: "button",
-								className: "dsh-git-group-chevron",
-								title: expanded ? "折叠" : "展开",
-								onClick: (e) => { e.stopPropagation(); expandCommit(c.hash); }
-							},
-								h(Primitives.IconTriangleRightFill14, {
-									size: 10,
-									className: clsx("dsh-files-caret-icon", expanded && "dsh-files-caret-icon-open")
-								})
-							),
-							h("span", { className: "dsh-git-log-hash" }, c.hash.slice(0, 7)),
-							h("span", { className: "dsh-git-log-subject" }, c.subject)
-						),
-						expanded
-							? h("div", { className: "dsh-git-log-files" },
-								!files
-									? h("div", { className: "dsh-git-log-loading" }, "加载变更文件…")
-									: files.length === 0
-										? h("div", { className: "dsh-git-log-loading" }, "无文件变更")
-										: files.map((f) => h("div", {
-											key: f.path,
-											className: "dsh-git-entry",
-											onClick: () => onOpenDiff?.({
-												path: f.path,
-												revA: `${c.hash}^`,
-												revB: c.hash,
-												label: `提交 ${c.hash.slice(0, 7)}`
-											})
-										},
-											h(GitStatusLetter, { letter: f.status, staged: true }),
-											h("span", { className: "dsh-git-entry-path" }, f.oldPath ? `${f.oldPath} → ${f.path}` : f.path),
-											h("span", { className: "dsh-git-entry-actions" },
-												h("button", {
-													type: "button",
-													className: "dsh-git-entry-action",
-													title: "查看 diff",
-													onClick: (e) => { e.stopPropagation(); onOpenDiff?.({
-														path: f.path,
-														revA: `${c.hash}^`,
-														revB: c.hash,
-														label: `提交 ${c.hash.slice(0, 7)}`
-													}); }
-												}, h(Primitives.IconCodeOutline16, { size: 13 })),
-												typeof onOpenFile === "function"
-													? h("button", {
-														type: "button",
-														className: "dsh-git-entry-action",
-														title: "打开文件",
-														onClick: (e) => { e.stopPropagation(); onOpenFile(f.path); }
-													}, h(Primitives.IconRightUpOutline16, { size: 13 }))
-													: null
-											)
-										))
-							)
-							: null
-					);
-				})
+		// ── Commit: multi-line message on top, Commit button below (VSCode) ──
+		h("div", { className: "dsh-git-commit-wrap" },
+			commitMore
+				? h("div", { className: "dsh-git-commit-menu" },
+					h("button", {
+						type: "button",
+						className: "dsh-git-more-item",
+						disabled: commitMsg.trim().length === 0 || commitBusy,
+						onClick: () => doCommit("push")
+					}, "提交并推送"),
+					h("button", {
+						type: "button",
+						className: "dsh-git-more-item",
+						disabled: commitMsg.trim().length === 0 || commitBusy,
+						onClick: () => doCommit("sync")
+					}, "提交并同步")
+				)
+				: null,
+			h("div", { className: "dsh-git-commit" },
+				h("textarea", {
+					className: "dsh-git-commit-input",
+					placeholder: "提交信息… (Ctrl+Enter 提交)",
+					rows: 2,
+					value: commitMsg,
+					onChange: (e) => setCommitMsg(e.target.value),
+					onKeyDown: (e) => {
+						if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !commitBusy) doCommit(false);
+					}
+				}),
+				h("div", { className: "dsh-git-commit-row" },
+					h("button", {
+						type: "button",
+						className: "dsh-git-commit-btn",
+						disabled: commitMsg.trim().length === 0 || commitBusy,
+						onClick: () => doCommit(false)
+					}, commitBusy ? "提交中…" : "Commit"),
+					h("button", {
+						type: "button",
+						className: clsx("dsh-git-more-btn", commitMore && "dsh-git-more-btn-open"),
+						title: "更多提交操作…",
+						onClick: () => setCommitMore((v) => !v)
+					}, h(Primitives.IconEllipsisOutline16, { size: 13 }))
+				)
 			)
-			: null,
+		),
 		// ── Change groups: staged above changes, count badges, hover group actions ──
 		h("div", { className: "dsh-git-groups" },
 			stagedEntries.length === 0 && unstagedEntries.length === 0
@@ -2816,44 +3272,103 @@ function GitPanel({ sessionId, onOpenFile, onOpenDiff }) {
 				)
 				: null
 		),
-		h("div", { className: "dsh-git-commit-wrap" },
-			commitMore
-				? h("div", { className: "dsh-git-commit-menu" },
-					h("button", {
-						type: "button",
-						className: "dsh-git-more-item",
-						disabled: commitMsg.trim().length === 0 || commitBusy,
-						onClick: () => doCommit("push")
-					}, "提交并推送"),
-					h("button", {
-						type: "button",
-						className: "dsh-git-more-item",
-						disabled: commitMsg.trim().length === 0 || commitBusy,
-						onClick: () => doCommit("sync")
-					}, "提交并同步")
-				)
+		// ── History: collapsible lower pane (VSCode-style), drag to resize ──
+		h("div", { className: "dsh-git-history" },
+			showLog
+				? h("div", {
+					className: "dsh-git-history-resizer",
+					title: "拖拽调整历史区域高度",
+					onPointerDown: historyResizeStart
+				})
 				: null,
-			h("div", { className: "dsh-git-commit" },
-				h("input", {
-					className: "dsh-git-commit-input",
-					placeholder: "提交信息…",
-					value: commitMsg,
-					onChange: (e) => setCommitMsg(e.target.value),
-					onKeyDown: (e) => { if (e.key === "Enter" && !commitBusy) doCommit(false); }
-				}),
+			h("div", {
+				className: "dsh-git-history-head",
+				title: showLog ? "折叠提交历史" : "展开提交历史",
+				onClick: toggleLog
+			},
 				h("button", {
 					type: "button",
-					className: "dsh-git-commit-btn",
-					disabled: commitMsg.trim().length === 0 || commitBusy,
-					onClick: () => doCommit(false)
-				}, commitBusy ? "提交中…" : "提交"),
-				h("button", {
-					type: "button",
-					className: clsx("dsh-git-more-btn", commitMore && "dsh-git-more-btn-open"),
-					title: "更多提交操作…",
-					onClick: () => setCommitMore((v) => !v)
-				}, h(Primitives.IconEllipsisOutline16, { size: 13 }))
-			)
+					className: "dsh-git-group-chevron",
+					title: showLog ? "折叠" : "展开",
+					onClick: (e) => { e.stopPropagation(); toggleLog(); }
+				},
+					h(Primitives.IconTriangleRightFill14, {
+						size: 10,
+						className: clsx("dsh-files-caret-icon", showLog && "dsh-files-caret-icon-open")
+					})
+				),
+				h("span", { className: "dsh-git-history-title" }, "提交历史"),
+				commits.length > 0 ? h("span", { className: "dsh-git-group-count" }, String(commits.length)) : null
+			),
+			showLog
+				? h("div", { className: "dsh-git-log", style: { height: `${historyH}px` } },
+					commits.length === 0
+						? h("div", { className: "dsh-git-log-loading" }, "加载提交历史…")
+						: commits.map((c) => {
+							const expanded = logExpanded[c.hash] === true;
+							const files = logFiles[c.hash];
+							return h("div", { key: c.hash, className: "dsh-git-log-commit" },
+								h("div", { className: "dsh-git-log-item", onClick: () => expandCommit(c.hash) },
+									h("button", {
+										type: "button",
+										className: "dsh-git-group-chevron",
+										title: expanded ? "折叠" : "展开",
+										onClick: (e) => { e.stopPropagation(); expandCommit(c.hash); }
+									},
+										h(Primitives.IconTriangleRightFill14, {
+											size: 10,
+											className: clsx("dsh-files-caret-icon", expanded && "dsh-files-caret-icon-open")
+										})
+									),
+									h("span", { className: "dsh-git-log-hash" }, c.hash.slice(0, 7)),
+									h("span", { className: "dsh-git-log-subject" }, c.subject)
+								),
+								expanded
+									? h("div", { className: "dsh-git-log-files" },
+										!files
+											? h("div", { className: "dsh-git-log-loading" }, "加载变更文件…")
+											: files.length === 0
+												? h("div", { className: "dsh-git-log-loading" }, "无文件变更")
+												: files.map((f) => h("div", {
+													key: f.path,
+													className: "dsh-git-entry",
+													onClick: () => onOpenDiff?.({
+														path: f.path,
+														revA: `${c.hash}^`,
+														revB: c.hash,
+														label: `提交 ${c.hash.slice(0, 7)}`
+													})
+												},
+													h(GitStatusLetter, { letter: f.status, staged: true }),
+													h("span", { className: "dsh-git-entry-path" }, f.oldPath ? `${f.oldPath} → ${f.path}` : f.path),
+													h("span", { className: "dsh-git-entry-actions" },
+														h("button", {
+															type: "button",
+															className: "dsh-git-entry-action",
+															title: "查看 diff",
+															onClick: (e) => { e.stopPropagation(); onOpenDiff?.({
+																path: f.path,
+																revA: `${c.hash}^`,
+																revB: c.hash,
+																label: `提交 ${c.hash.slice(0, 7)}`
+															}); }
+														}, h(Primitives.IconCodeOutline16, { size: 13 })),
+														typeof onOpenFile === "function"
+															? h("button", {
+																type: "button",
+																className: "dsh-git-entry-action",
+																title: "打开文件",
+																onClick: (e) => { e.stopPropagation(); onOpenFile(f.path); }
+															}, h(Primitives.IconRightUpOutline16, { size: 13 }))
+															: null
+													)
+												))
+									)
+									: null
+							);
+						})
+				)
+				: null
 		)
 	);
 }
@@ -2877,16 +3392,50 @@ function GrepHighlightedLine({ text, column, length }) {
 }
 
 function GrepPanel({ sessionId, onOpenFile }) {
-	const [query, setQuery] = useState("");
-	const [replaceText, setReplaceText] = useState("");
-	const [caseSensitive, setCaseSensitive] = useState(false);
-	const [wholeWord, setWholeWord] = useState(false);
-	const [useRegex, setUseRegex] = useState(false);
-	const [context, setContext] = useState(0);
-	const [excludes, setExcludes] = useState(DEFAULT_EXCLUDES);
-	const [includes, setIncludes] = useState("");
+	// Persisted per-session panel UI: survives activity-bar switches, drawer
+	// close/reopen, workspace switches and page reloads (panelState + snapshot).
+	const grepUiRef = useRef(panelEntryFor(sessionId).grep);
+	const [query, setQueryState] = useState(grepUiRef.current.query);
+	const [replaceText, setReplaceTextState] = useState(grepUiRef.current.replaceText);
+	const [caseSensitive, setCaseSensitiveState] = useState(grepUiRef.current.caseSensitive);
+	const [wholeWord, setWholeWordState] = useState(grepUiRef.current.wholeWord);
+	const [useRegex, setUseRegexState] = useState(grepUiRef.current.useRegex);
+	const [context, setContextState] = useState(grepUiRef.current.context);
+	const [excludes, setExcludesState] = useState(grepUiRef.current.excludes);
+	const [includes, setIncludesState] = useState(grepUiRef.current.includes);
+	const [collapsed, setCollapsedState] = useState(grepUiRef.current.collapsed); // path -> true
+	useEffect(() => {
+		const grep = panelEntryFor(sessionId).grep;
+		grepUiRef.current = grep;
+		setQueryState(grep.query);
+		setReplaceTextState(grep.replaceText);
+		setCaseSensitiveState(grep.caseSensitive);
+		setWholeWordState(grep.wholeWord);
+		setUseRegexState(grep.useRegex);
+		setContextState(grep.context);
+		setExcludesState(grep.excludes);
+		setIncludesState(grep.includes);
+		setCollapsedState(grep.collapsed);
+	}, [sessionId]);
+	const persistGrep = (field, value) => {
+		grepUiRef.current[field] = typeof value === "function" ? value(grepUiRef.current[field]) : value;
+		schedulePersist();
+		return grepUiRef.current[field];
+	};
+	const setQuery = (value) => { setQueryState(persistGrep("query", value)); };
+	const setReplaceText = (value) => { setReplaceTextState(persistGrep("replaceText", value)); };
+	const setCaseSensitive = (value) => { setCaseSensitiveState(persistGrep("caseSensitive", value)); };
+	const setWholeWord = (value) => { setWholeWordState(persistGrep("wholeWord", value)); };
+	const setUseRegex = (value) => { setUseRegexState(persistGrep("useRegex", value)); };
+	const setContext = (value) => { setContextState(persistGrep("context", value)); };
+	const setExcludes = (value) => { setExcludesState(persistGrep("excludes", value)); };
+	const setIncludes = (value) => { setIncludesState(persistGrep("includes", value)); };
+	const setCollapsed = (updater) => {
+		grepUiRef.current.collapsed = typeof updater === "function" ? updater(grepUiRef.current.collapsed) : updater;
+		setCollapsedState(grepUiRef.current.collapsed);
+		schedulePersist();
+	};
 	const [files, setFiles] = useState([]); // [{ path, hits: [{line,column,length,text}], contextLines? }]
-	const [collapsed, setCollapsed] = useState({}); // path -> true
 	const [truncated, setTruncated] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState(null);
@@ -2953,7 +3502,9 @@ function GrepPanel({ sessionId, onOpenFile }) {
 	const buildReplacer = () => {
 		const trimmed = query.trim();
 		if (trimmed.length === 0) return null;
-		const flags = caseSensitive ? "" : "i";
+		// "g" is required: replace() only visits every match with it (a
+		// missing flag silently replaced just the first occurrence per file).
+		const flags = caseSensitive ? "g" : "gi";
 		if (useRegex) {
 			return new RegExp(trimmed, flags);
 		}
@@ -2994,6 +3545,23 @@ function GrepPanel({ sessionId, onOpenFile }) {
 				replaced = out;
 			}
 			await fsWrite(file.path, replaced, sessionId);
+			// If the file is open in the editor, update its buffer in place so
+			// the replacement is visible and the user's view stays consistent
+			// (writing only to disk would silently diverge from the buffer).
+			// BUT: never clobber UNSAVED edits — the replacement was computed
+			// from the disk copy, so overwriting a dirty buffer would silently
+			// discard the user's changes. Flag the disk change instead.
+			const store = explorerState.bySession.get(sessionId ?? "");
+			const openEntry = store?.openFiles.find((f) => f.path === file.path);
+			if (store && openEntry) {
+				if (openEntry.dirty) {
+					store.openFiles = store.openFiles.map((f) => f.path === file.path ? { ...f, diskChanged: true } : f);
+				} else {
+					store.openFiles = store.openFiles.map((f) => f.path === file.path ? { ...f, text: replaced, savedText: replaced, dirty: false, diskChanged: false } : f);
+				}
+				drawerState.filesDirty = true;
+				for (const listener of drawerState.listeners) listener();
+			}
 			drawerState.gitDirty = true;
 			for (const listener of drawerState.listeners) listener();
 			await runSearch(query, caseSensitive, wholeWord, useRegex, context, excludes, includes);
@@ -3194,14 +3762,34 @@ function GrepPanel({ sessionId, onOpenFile }) {
 let termIdSeq = 0;
 let tabIdSeq = 0;
 
+/**
+ * Live terminals survive component remounts (drawer close/reopen, workspace
+ * switches): the xterm instance + its pty WebSocket live here at module
+ * level. A remounted XtermTerm re-attaches the existing DOM instead of
+ * creating a fresh pty. Entries are only removed by explicit close actions.
+ */
+const termRegistry = /* @__PURE__ */ new Map(); // paneId -> { term, ws, fit }
+
+/** UI shape of the terminal panel, also module-level so remounts restore tabs. */
+const terminalState = { tabs: [], activeTab: null, open: false, everOpened: false };
+
+/** Explicitly kill a terminal pane (tab close / pane close). */
+function destroyTerminalPane(paneId) {
+	const entry = termRegistry.get(paneId);
+	if (!entry) return;
+	termRegistry.delete(paneId);
+	try { entry.ws?.close(); } catch { /* noop */ }
+	try { entry.term?.dispose(); } catch { /* noop */ }
+}
+
 function termWsUrl(sessionId) {
 	const proto = location.protocol === "https:" ? "wss:" : "ws:";
 	return `${proto}//${location.host}/monaco-term?sessionId=${encodeURIComponent(sessionId ?? "")}`;
 }
 
 /** One xterm terminal wired to one host pty over WebSocket. */
-function XtermTerm({ sessionId, onTitle }) {
-	console.log("[dsh-workbench] XtermTerm mounted, sessionId:", sessionId);
+function XtermTerm({ paneId, sessionId, onTitle }) {
+	console.log("[dsh-workbench] XtermTerm mounted, paneId:", paneId, "sessionId:", sessionId);
 	const hostRef = useRef(null);
 	const termRef = useRef(null);
 	const wsRef = useRef(null);
@@ -3213,6 +3801,65 @@ function XtermTerm({ sessionId, onTitle }) {
 		let fit = null;
 		let ws = null;
 		let ro = null;
+
+		// Re-attach path: this pane already has a live terminal (drawer
+		// close/reopen, workspace switch, any remount). Move the xterm DOM
+		// into the fresh host and reuse the pty WebSocket — nothing resets.
+		const existing = paneId ? termRegistry.get(paneId) : void 0;
+		if (existing && existing.term && existing.ws && existing.ws.readyState === WebSocket.OPEN) {
+			term = existing.term;
+			ws = existing.ws;
+			fit = existing.fit;
+			hostRef.current?.appendChild(term.element);
+			termRef.current = term;
+			wsRef.current = ws;
+			// Debounced resize: trailing 80ms, only when cols/rows actually
+			// change (dragging the drawer fires ResizeObserver per frame).
+			const scheduleResize = (() => {
+				let timer = null;
+				let last = "";
+				return () => {
+					if (timer !== null) return;
+					timer = setTimeout(() => {
+						timer = null;
+						if (!term || !ws || ws.readyState !== WebSocket.OPEN) return;
+						try {
+							fit.fit();
+							const sig = `${term.cols}x${term.rows}`;
+							if (sig !== last) {
+								last = sig;
+								ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+							}
+						} catch { /* noop */ }
+					}, 80);
+				};
+			})();
+			ro = new ResizeObserver(scheduleResize);
+			ro.observe(hostRef.current);
+			window.setTimeout(scheduleResize, 100);
+			let lastFocusSeq = drawerState.termFocusSeq;
+			disposedFont = subscribeDrawer(() => {
+				const font = TERM_FONTS.find((f) => f.id === drawerState.termFont) ?? TERM_FONTS[0];
+				try { term.setOption("fontFamily", font.family); } catch { /* noop */ }
+				// Ctrl+` activation: focus this terminal when requested.
+				if (drawerState.termFocusSeq !== lastFocusSeq) {
+					lastFocusSeq = drawerState.termFocusSeq;
+					try { term.focus(); } catch { /* noop */ }
+				}
+			});
+			console.log("[dsh-workbench] re-attached existing terminal for pane:", paneId);
+			return () => {
+				disposed = true;
+				disposedFont?.();
+				ro?.disconnect();
+				// Detach, never destroy: the pty keeps running until closed.
+				try { term.element.parentElement?.removeChild(term.element); } catch { /* noop */ }
+			};
+		}
+
+		// Create path: brand-new pane. The pty is bound to the session that
+		// spawned it and must survive session switches (VSCode keeps terminals
+		// across worktrees).
 		loadXterm().then((Terminal) => {
 			console.log("[dsh-workbench] xterm loaded, Terminal:", typeof Terminal, "FitAddon:", typeof window.FitAddon);
 			if (disposed || !hostRef.current) return;
@@ -3236,8 +3883,13 @@ function XtermTerm({ sessionId, onTitle }) {
 				FitAddonCtor = FitAddonCtor.FitAddon;
 			}
 			console.log("[dsh-workbench] FitAddon ctor:", typeof FitAddonCtor);
-			fit = new FitAddonCtor();
-			term.loadAddon(fit);
+			if (typeof FitAddonCtor === "function") {
+				fit = new FitAddonCtor();
+				term.loadAddon(fit);
+			} else {
+				// FitAddon missing: terminal still works, just without auto-fit.
+				fit = null;
+			}
 			// WebGL renderer: enables font ligatures; silently falls back to
 			// the canvas renderer when WebGL is unavailable or fails.
 			try {
@@ -3265,7 +3917,16 @@ function XtermTerm({ sessionId, onTitle }) {
 			wsRef.current = ws;
 			ws.onopen = () => console.log("[dsh-workbench] term ws open");
 			ws.onerror = (e) => console.warn("[dsh-workbench] term ws error");
-			ws.onclose = () => console.warn("[dsh-workbench] term ws closed");
+			ws.onclose = () => {
+				console.warn("[dsh-workbench] term ws closed");
+				// The pty is gone: drop the registry entry so a later remount
+				// creates a fresh terminal instead of re-attaching a dead one,
+				// and dispose the orphaned xterm instance (leak prevention).
+				if (paneId && termRegistry.get(paneId)?.ws === ws) {
+					termRegistry.delete(paneId);
+				}
+				try { term?.dispose(); } catch { /* noop */ }
+			};
 			ws.onmessage = (event) => {
 				let message;
 				try { message = JSON.parse(event.data); } catch { return; }
@@ -3279,23 +3940,47 @@ function XtermTerm({ sessionId, onTitle }) {
 					ws.send(JSON.stringify({ type: "input", data }));
 				}
 			});
-			// Keep the pty size in sync with the pane.
-			const sendResize = () => {
-				if (!term || !ws || ws.readyState !== WebSocket.OPEN) return;
-				try {
-					fit.fit();
-					ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-				} catch { /* noop */ }
-			};
-			ro = new ResizeObserver(sendResize);
+			// Debounced resize (see attach path): trailing 80ms, only when
+			// cols/rows change. Also re-send once the socket is open — the
+			// initial fit may have happened before the handshake completed.
+			const scheduleResize = (() => {
+				let timer = null;
+				let last = "";
+				return () => {
+					if (timer !== null) return;
+					timer = setTimeout(() => {
+						timer = null;
+						if (!term || !ws || ws.readyState !== WebSocket.OPEN) return;
+						try {
+							fit.fit();
+							const sig = `${term.cols}x${term.rows}`;
+							if (sig !== last) {
+								last = sig;
+								ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+							}
+						} catch { /* noop */ }
+					}, 80);
+				};
+			})();
+			ro = new ResizeObserver(scheduleResize);
 			ro.observe(hostRef.current);
-			window.setTimeout(sendResize, 100);
-			// Live font switch: update this terminal when the shared font changes.
+			window.setTimeout(scheduleResize, 100);
+			ws.onopen = () => {
+				console.log("[dsh-workbench] term ws open");
+				scheduleResize();
+			};
+			// Live font switch + Ctrl+` activation for this terminal.
+			let lastFocusSeq = drawerState.termFocusSeq;
 			const offFont = subscribeDrawer(() => {
 				const font = TERM_FONTS.find((f) => f.id === drawerState.termFont) ?? TERM_FONTS[0];
 				try { term.setOption("fontFamily", font.family); } catch { /* noop */ }
+				if (drawerState.termFocusSeq !== lastFocusSeq) {
+					lastFocusSeq = drawerState.termFocusSeq;
+					try { term.focus(); } catch { /* noop */ }
+				}
 			});
 			disposedFont = offFont;
+			if (paneId) termRegistry.set(paneId, { term, ws, fit });
 		}).catch((error) => {
 			console.warn("[dsh-workbench] xterm load failed:", error.message);
 		});
@@ -3303,14 +3988,17 @@ function XtermTerm({ sessionId, onTitle }) {
 			disposed = true;
 			disposedFont?.();
 			ro?.disconnect();
-			try { ws?.close(); } catch { /* noop */ }
-			try { term?.dispose(); } catch { /* noop */ }
+			// Detach, never destroy: the pty keeps running until the pane is
+			// explicitly closed (destroyTerminalPane). The registry entry stays
+			// so a later remount re-attaches this same terminal.
+			if (term && term.element) {
+				try { term.element.parentElement?.removeChild(term.element); } catch { /* noop */ }
+			}
 			termRef.current = null;
 			wsRef.current = null;
 		};
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, []); // create once: the pty is bound to the session that spawned it and
-	// must survive session switches (VSCode keeps terminals across worktrees)
+	}, []);
 
 	return h("div", { className: "dsh-term-host", ref: hostRef });
 }
@@ -3318,15 +4006,32 @@ function XtermTerm({ sessionId, onTitle }) {
 /** Terminal panel: tab bar (new/close) + one or more side-by-side panes per tab. */
 function TerminalView({ sessionId }) {
 	console.log("[dsh-workbench] TerminalView mounted, sessionId:", sessionId);
-	const [tabs, setTabs] = useState([]); // [{ id, title, panes: [{id, title}] }]
-	const [activeTab, setActiveTab] = useState(null);
+	// Tabs live at module level so any remount (workspace switch) restores
+	// them; the panes re-attach their live terminals via termRegistry.
+	const [tabs, setTabs] = useState(terminalState.tabs); // [{ id, title, panes: [{id, title}] }]
+	const [activeTab, setActiveTabState] = useState(terminalState.activeTab);
+
+	const setActiveTab = (id) => {
+		terminalState.activeTab = id;
+		setActiveTabState(id);
+		schedulePersist();
+	};
+	const updateTabs = (updater) => {
+		setTabs((current) => {
+			const next = typeof updater === "function" ? updater(current) : updater;
+			terminalState.tabs = next;
+			schedulePersist();
+			return next;
+		});
+	};
 
 	const newTab = () => {
+		if (terminalState.tabs.length >= 8) return; // cap resident ptys
 		const id = `tab-${++tabIdSeq}`;
 		const paneId = `pane-${++termIdSeq}`;
 		const tab = { id, title: "终端", panes: [{ id: paneId, title: `终端 ${termIdSeq}` }] };
 		console.log("[dsh-workbench] newTab:", id, paneId);
-		setTabs((current) => [...current, tab]);
+		updateTabs((current) => [...current, tab]);
 		setActiveTab(id);
 	};
 
@@ -3340,25 +4045,32 @@ function TerminalView({ sessionId }) {
 	const splitPane = () => {
 		if (!active) return;
 		const paneId = `pane-${++termIdSeq}`;
-		setTabs((current) => current.map((t) => t.id === active.id
+		updateTabs((current) => current.map((t) => t.id === active.id
 			? { ...t, panes: [...t.panes, { id: paneId, title: `终端 ${termIdSeq}` }] }
 			: t));
 	};
 
 	const closeTab = (tabId) => {
-		setTabs((current) => {
-			const next = current.filter((t) => t.id !== tabId);
-			return next;
-		});
-		setActiveTab((cur) => {
+		const tab = tabs.find((t) => t.id === tabId);
+		tab?.panes.forEach((p) => destroyTerminalPane(p.id));
+		const rest = tabs.filter((t) => t.id !== tabId);
+		updateTabs(rest);
+		if (rest.length === 0) {
+			// Never leave the panel with no terminals: auto-create a fresh one.
+			newTab();
+			return;
+		}
+		setActiveTabState((cur) => {
 			if (cur !== tabId) return cur;
-			const rest = tabs.filter((t) => t.id !== tabId);
-			return rest.length > 0 ? rest[rest.length - 1].id : null;
+			const next = rest[rest.length - 1].id;
+			terminalState.activeTab = next;
+			return next;
 		});
 	};
 
 	const closePane = (tabId, paneId) => {
-		setTabs((current) => current.map((t) => {
+		destroyTerminalPane(paneId);
+		updateTabs((current) => current.map((t) => {
 			if (t.id !== tabId) return t;
 			const panes = t.panes.filter((p) => p.id !== paneId);
 			return { ...t, panes: panes.length > 0 ? panes : [{ id: `pane-${++termIdSeq}`, title: `终端 ${termIdSeq}` }] };
@@ -3401,6 +4113,7 @@ function TerminalView({ sessionId }) {
 				value: drawerState.termFont,
 				onChange: (e) => {
 					drawerState.termFont = e.target.value;
+					schedulePersist();
 					for (const listener of drawerState.listeners) listener();
 				}
 			}, installedTermFonts().map((f) => h("option", { key: f.id, value: f.id }, f.label)))
@@ -3422,7 +4135,22 @@ function TerminalView({ sessionId }) {
 							}, h(Primitives.IconCloseOutline16, { size: 11 }))
 							: null
 					),
-					h(XtermTerm, { sessionId })
+					h(XtermTerm, {
+						paneId: pane.id,
+						sessionId,
+						onTitle: (term) => {
+							// Mirror the shell's own title (if any) into the tab
+							// — addressed by the pane's own tab, so background
+							// tabs update too (not just the active one).
+							term.onTitleChange?.((title) => {
+								if (!title) return;
+								updateTabs((current) => current.map((t) => {
+									if (!t.panes.some((p) => p.id === pane.id)) return t;
+									return { ...t, panes: t.panes.map((p) => p.id === pane.id ? { ...p, title } : p) };
+								}));
+							});
+						}
+					})
 				))
 				: h("div", { className: "dsh-files-empty" }, "无终端")
 		)
@@ -3440,12 +4168,156 @@ const drawerState = {
 	width: DRAWER_DEFAULT_WIDTH,
 	theme: "vs-dark",
 	gitDirty: false,
+	filesDirty: false, // grep replace touched an open file's buffer (broadcast)
 	activityView: "files",
 	termFont: "maple",
 	grepFocus: null, // "find" | "replace" — consumed by GrepPanel
 	gitCount: 0, // total changes, for the activity-bar badge
+	pendingOpenPath: null, // chat file link while the drawer is closed
+	historyHeight: 260, // git history pane height (px)
+	termFocusSeq: 0, // bumped to ask the active terminal to focus (Ctrl+`)
 	listeners: /* @__PURE__ */ new Set()
 };
+
+const HISTORY_MIN_H = 100;
+const HISTORY_MAX_H = 900;
+function clampHistoryHeight(h) {
+	return Math.min(HISTORY_MAX_H, Math.max(HISTORY_MIN_H, Math.round(h)));
+}
+
+// ── whole-workbench persistence: module state + localStorage snapshot ──
+// Every UI state that must survive workspace switches, view switches, drawer
+// close/reopen and even page reloads lives in the module-level stores above
+// (drawerState / explorerState / panelState / terminalState). schedulePersist
+// debounce-writes a JSON snapshot to localStorage; restoreWorkbench() runs
+// once at plugin apply to rebuild the stores from that snapshot.
+
+const WORKBENCH_KEY = "dsh-workbench:v2";
+let persistTimer = null;
+
+/** Synchronous snapshot write (debounce target + pagehide flush). */
+function flushPersist() {
+	if (persistTimer !== null) {
+		clearTimeout(persistTimer);
+		persistTimer = null;
+	}
+	try {
+		// Cap the persisted session set (most recent first) so the snapshot
+		// cannot grow unboundedly across many workspaces (localStorage quota).
+		const allSessions = [...explorerState.bySession.entries()];
+		const sessions = allSessions.slice(-8).map(([sid, e]) => {
+			const panel = panelState.bySession.get(sid);
+			return {
+				sid,
+				root: e.root,
+				// Unsaved buffers survive reloads (capped to keep the
+				// snapshot small); clean files only carry their path.
+				openFiles: e.openFiles.map((f) => ({
+					path: f.path,
+					dirty: f.dirty === true,
+					text: f.dirty === true && (f.text?.length ?? 0) <= 262144 ? f.text : void 0
+				})),
+				activePath: e.activePath,
+				expanded: [...e.expanded],
+				preview: e.preview ?? false,
+				diffView: e.diffView ?? null,
+				git: panel?.git ?? null,
+				grep: panel?.grep ?? null
+			};
+		});
+		const snapshot = {
+			drawer: {
+				open: drawerState.open,
+				width: drawerState.width,
+				theme: drawerState.theme,
+				termFont: drawerState.termFont,
+				activityView: drawerState.activityView,
+				historyHeight: drawerState.historyHeight
+			},
+			sessions,
+			tabs: terminalState.tabs,
+			activeTab: terminalState.activeTab,
+			termOpen: terminalState.open,
+			termEverOpened: terminalState.everOpened
+		};
+		localStorage.setItem(WORKBENCH_KEY, JSON.stringify(snapshot));
+	} catch { /* storage may be unavailable */ }
+}
+
+function schedulePersist() {
+	if (persistTimer !== null) return;
+	persistTimer = window.setTimeout(flushPersist, 800);
+}
+
+// Flush synchronously when the page goes away (refresh/close), so the very
+// latest edits survive navigation.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+	window.addEventListener("pagehide", flushPersist);
+}
+
+function restoreWorkbench() {
+	try {
+		const raw = localStorage.getItem(WORKBENCH_KEY);
+		if (!raw) return;
+		const snap = JSON.parse(raw);
+		if (snap.drawer) {
+			if (typeof snap.drawer.width === "number") drawerState.width = clampDrawerWidth(snap.drawer.width);
+			if (typeof snap.drawer.theme === "string") drawerState.theme = snap.drawer.theme;
+			if (typeof snap.drawer.termFont === "string") drawerState.termFont = snap.drawer.termFont;
+			if (typeof snap.drawer.activityView === "string") drawerState.activityView = snap.drawer.activityView;
+			if (typeof snap.drawer.historyHeight === "number") drawerState.historyHeight = clampHistoryHeight(snap.drawer.historyHeight);
+			drawerState.open = snap.drawer.open === true;
+		}
+		for (const s of snap.sessions ?? []) {
+			if (!s.sid) continue;
+			explorerState.bySession.set(s.sid, {
+				root: s.root ?? "",
+				// Dirty buffers restore their unsaved text immediately; clean
+				// files restore as loading placeholders re-read from disk.
+				openFiles: (s.openFiles ?? []).map((f) => typeof f === "string"
+					? { path: f, text: "", dirty: false, savedText: "", mtimeMs: null, loading: true }
+					: f.dirty === true
+						// A dirty buffer whose text was NOT stored (oversized
+						// snapshot cap) restores as a clean placeholder — never
+						// as an empty dirty buffer, which Ctrl+S would write
+						// over the real file.
+						? f.text !== void 0 && f.text !== null
+							? { path: f.path, text: f.text, dirty: true, savedText: "", mtimeMs: null, loading: false }
+							: { path: f.path, text: "", dirty: false, savedText: "", mtimeMs: null, loading: true, lostUnsaved: true }
+						: { path: f.path, text: "", dirty: false, savedText: "", mtimeMs: null, loading: true }),
+				activePath: s.activePath ?? null,
+				expanded: new Set(s.expanded ?? []),
+				children: new Map(),
+				// Only mark the tree as user-touched when there IS persisted
+				// expansion state; otherwise the root defaults to expanded.
+				touched: Array.isArray(s.expanded) && s.expanded.length > 0,
+				preview: typeof s.preview === "boolean" ? s.preview : void 0,
+				diffView: s.diffView ?? null
+			});
+			panelState.bySession.set(s.sid, {
+				git: { collapsed: {}, logExpanded: {}, logFiles: {}, commitMsg: "", showLog: false, commits: [], ...(s.git ?? {}) },
+				grep: { query: "", replaceText: "", caseSensitive: false, wholeWord: false, useRegex: false, context: 0, excludes: DEFAULT_EXCLUDES, includes: "", collapsed: {}, ...(s.grep ?? {}) }
+			});
+		}
+		terminalState.tabs = Array.isArray(snap.tabs) ? snap.tabs : [];
+		terminalState.activeTab = terminalState.tabs.some((t) => t?.id === snap.activeTab)
+			? snap.activeTab
+			: terminalState.tabs.length > 0 ? terminalState.tabs[terminalState.tabs.length - 1].id : null;
+		terminalState.open = snap.termOpen === true;
+		terminalState.everOpened = snap.termEverOpened === true || terminalState.tabs.length > 0;
+		// Advance the id counters past every restored tab/pane id, so "new
+		// tab" / "split" never collide with restored ids (duplicate keys,
+		// wrong-tab close, shared xterm DOM across panes).
+		for (const tab of terminalState.tabs) {
+			const tm = /^tab-(\d+)$/.exec(tab?.id ?? "");
+			if (tm) tabIdSeq = Math.max(tabIdSeq, Number(tm[1]));
+			for (const pane of tab?.panes ?? []) {
+				const pm = /^pane-(\d+)$/.exec(pane?.id ?? "");
+				if (pm) termIdSeq = Math.max(termIdSeq, Number(pm[1]));
+			}
+		}
+	} catch { /* corrupted snapshot: ignore */ }
+}
 
 function clampDrawerWidth(width) {
 	// Never wider than the viewport (minus a small margin), never below the min.
@@ -3456,6 +4328,7 @@ function clampDrawerWidth(width) {
 function setFilesDrawer(open) {
 	if (drawerState.open === open) return;
 	drawerState.open = open;
+	schedulePersist();
 	for (const listener of drawerState.listeners) listener();
 }
 
@@ -3486,6 +4359,7 @@ function DrawerResizer() {
 				if (!drag) return;
 				// The drawer sits on the right: dragging left widens it.
 				drawerState.width = clampDrawerWidth(drag.startWidth + (drag.startX - event.clientX));
+				schedulePersist();
 				for (const listener of drawerState.listeners) listener();
 			},
 			onUp: () => {
@@ -3575,6 +4449,39 @@ function FilesHeaderAction(props) {
 	}, h(Primitives.IconPanelLeftOutline16, { size: 15 }));
 }
 
+/**
+ * Render-error boundary around the workbench: a crash inside FilesView must
+ * show a recoverable message instead of blanking the drawer (or the app).
+ * (Null in environments without a full React, e.g. the bundle smoke test.)
+ */
+const DrawerErrorBoundary = React.Component
+	? class DrawerErrorBoundary extends React.Component {
+		constructor(props) {
+			super(props);
+			this.state = { error: null };
+		}
+		static getDerivedStateFromError(error) {
+			return { error };
+		}
+		componentDidCatch(error, info) {
+			console.error("[dsh-workbench] drawer crashed:", error, info);
+		}
+		render() {
+			if (this.state.error) {
+				return h("div", { className: "dsh-files-error", style: { padding: 16 } },
+					h("div", null, `工作台渲染出错: ${this.state.error.message ?? String(this.state.error)}`),
+					h("button", {
+						type: "button",
+						className: "dsh-git-commit-btn",
+						style: { marginTop: 8 },
+						onClick: () => this.setState({ error: null })
+					}, "重试"));
+			}
+			return this.props.children;
+		}
+	}
+	: null;
+
 /** Overlay drawer: right-side panel with the file tree + editor. */
 function FilesDrawer(props) {
 	const open = useDrawerOpen();
@@ -3584,6 +4491,11 @@ function FilesDrawer(props) {
 	const currentCwd = currentId !== void 0 ? sessions?.byId?.[currentId]?.cwd : void 0;
 	const [width, setWidth] = useState(drawerState.width);
 	useEffect(() => subscribeDrawer(() => setWidth(drawerState.width)), []);
+	// The chosen theme colors the whole workbench, not just Monaco: the
+	// overlay carries data-wb-theme so the CSS variable sets below cascade
+	// over the entire drawer.
+	const [wbTheme, setWbTheme] = useState(drawerState.theme);
+	useEffect(() => subscribeDrawer(() => setWbTheme(drawerState.theme)), []);
 
 	useEffect(() => {
 		if (!open) return;
@@ -3594,11 +4506,23 @@ function FilesDrawer(props) {
 		return () => window.removeEventListener("keydown", onKey);
 	}, [open]);
 
-	if (!open) return null;
-	return h("div", { className: "dsh-files-overlay", onClick: (e) => { if (e.target === e.currentTarget) setFilesDrawer(false); } },
+	// The drawer is hidden, not unmounted, when closed: unmounting would kill
+	// the TerminalView's pty processes (and reset the terminal every reopen).
+	// The overlay handles its own click-to-close, so display:none is enough.
+	return h("div", {
+		className: "dsh-files-overlay",
+		"data-wb-theme": wbTheme,
+		style: open ? void 0 : { display: "none" },
+		"aria-hidden": open ? void 0 : true,
+		onClick: (e) => { if (e.target === e.currentTarget) setFilesDrawer(false); }
+	},
 		h("div", { className: "dsh-files-drawer", role: "dialog", "aria-label": "Files", style: { width: `${width}px` } },
 			h(DrawerResizer, null),
-			h(FilesView, { sessionId: currentId, cwd: currentCwd, onClose: () => setFilesDrawer(false) })
+			DrawerErrorBoundary
+				? h(DrawerErrorBoundary, null,
+					h(FilesView, { sessionId: currentId, cwd: currentCwd, onClose: () => setFilesDrawer(false) })
+				)
+				: h(FilesView, { sessionId: currentId, cwd: currentCwd, onClose: () => setFilesDrawer(false) })
 		)
 	);
 }
@@ -3607,6 +4531,9 @@ const filesToolview = {
 	name: "files-toolview",
 	inject: ["slots"],
 	apply(ctx) {
+		// Restore the whole-workbench snapshot (drawer, workspaces, panels,
+		// terminal tabs) before any UI mounts.
+		restoreWorkbench();
 		// Trigger button in the session header's utility row (top right), right
 		// after the "Session log" entry — the Files drawer opens without leaving
 		// the chat. order 20 sorts it after session-log-download (default 0).
